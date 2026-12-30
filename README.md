@@ -48,7 +48,18 @@ export JAVA_HOME=/path/to/jdk
 ./build.sh          # 产出 GitHubRadar.apk
 ```
 
-- 首次构建若没有 `~/.android/debug.keystore`，脚本会自动生成一个调试签名。**发布给别人安装请换成自己的 release 签名**（`KEYSTORE` / `KS_PASS` / `KS_ALIAS` 环境变量可覆盖）。
+- 首次构建若没有 `~/.android/debug.keystore`，脚本会自动生成一个调试签名。**发布给别人安装请换成自己的 release 签名**：
+
+```bash
+export KEYSTORE=/path/to/gh-radar-release.keystore
+export KS_PASS='你的密钥口令'
+export KS_ALIAS=gh-radar
+./build.sh
+```
+
+  Release 请用你自己的密钥重新签名，并把证书 SHA-256 写进 Release 说明，方便用户核对。
+
+> ⚠️ 签名切换会影响覆盖安装：从 v1.4 起官方包改用 release 密钥（证书 SHA-256 `cd6ac3790a981c70986a67ff5da3b02bea1e3cdcaf06787492a7976bab6d6686`），与 v1.3 及更早的调试签名包不兼容，升级前需先卸载旧版。
 - 想改应用名，编辑 `res/values/strings.xml`；想改包名，编辑 `AndroidManifest.xml` 的 `package` 与 `src/` 下的目录名。
 
 ## 目录结构

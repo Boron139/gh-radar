@@ -437,7 +437,7 @@
       '<button class="btn sm danger" data-act="clear-watch">清空</button></div>' +
       '</div>';
 
-    html += '<div class="foot">仓库雷达 1.3<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
+    html += '<div class="foot">仓库雷达 1.4<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
     return html;
   }
 
