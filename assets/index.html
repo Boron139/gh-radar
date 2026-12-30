@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0e14">
+<title>GitHub雷达</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">◎</div>
+    <div>
+      <h1>GitHub雷达</h1>
+      <p><i class="dot" id="dot"></i><span id="statusText">镜像待测</span></p>
+    </div>
+  </div>
+  <button class="iconbtn" data-act="mirror-test" title="镜像测速">⚡</button>
+</header>
+
+<main id="view"></main>
+
+<nav class="tabbar">
+  <button data-act="tab" data-v="discover"><span class="ic">🧭</span>发现</button>
+  <button data-act="tab" data-v="search"><span class="ic">🔍</span>搜索</button>
+  <button data-act="tab" data-v="watch"><span class="ic">📡</span>监控<i class="badge" id="tabBadge"></i></button>
+  <button data-act="tab" data-v="settings"><span class="ic">⚙️</span>设置</button>
+</nav>
+
+<div id="sheet">
+  <div class="sheet-head">
+    <button class="iconbtn" data-act="detail-close">‹</button>
+    <div class="t" id="sheetTitle">项目详情</div>
+    <button class="iconbtn" data-act="detail-more">⋯</button>
+  </div>
+  <div class="sheet-body" id="sheetBody"></div>
+</div>
+
+<div id="picker">
+  <div class="box">
+    <div class="sheet-head" style="padding:0 0 8px;background:none">
+      <div class="t" id="pickerTitle">选择</div>
+      <button class="iconbtn" data-act="picker-close">×</button>
+    </div>
+    <div class="list" id="pickerList"></div>
+  </div>
+</div>
+
+<div id="dlbar" class="dlbar"></div>
+<div id="toast"></div>
+
+<script src="api.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

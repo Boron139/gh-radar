@@ -1,0 +1,20 @@
+# 构建产物
+build/
+*.apk
+*.aab
+*.idsig
+*.flata
+dist/
+
+# 签名与本地配置
+*.jks
+*.keystore
+local.properties
+keystore.properties
+
+# IDE / 系统
+.idea/
+.gradle/
+*.iml
+.DS_Store
+Thumbs.db

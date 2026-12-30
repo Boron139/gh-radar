@@ -1,0 +1,1288 @@
+/* GitHub雷达 — 界面与业务逻辑（ES5，兼容旧 WebView） */
+(function () {
+  'use strict';
+
+  var A = window.API;
+  var Native = window.GHB || null;
+
+  var cfg = A.cfg.load();
+  var watch = A.readJSON('gh_watch', []);
+  var hist = A.readJSON('gh_hist', []);
+
+  var S = {
+    tab: 'discover',
+    disc: 'trend',
+    discData: {},
+    discErr: {},
+    discLoading: null,
+    q: '',
+    results: [],
+    searchErr: '',
+    searching: false,
+    page: 1,
+    hasMore: false,
+    detail: null,
+    detailRepo: null,
+    detailRels: [],
+    detailErr: '',
+    showReadme: false,
+    readme: null,
+    releasesAll: false,
+    checking: false,
+    checkDone: 0,
+    checkTotal: 0,
+    apps: [],
+    pickerFull: null
+  };
+
+  var DEVICE_ABI = '';
+  try { if (Native && Native.abi) DEVICE_ABI = String(Native.abi() || ''); } catch (e) {}
+
+  /* ---------------- 小工具 ---------------- */
+  function $(id) { return document.getElementById(id); }
+  function h(s) { return A.esc(s); }
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function letter(name) {
+    var c = (name || '?').charAt(0).toUpperCase();
+    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="76" height="76"><rect width="76" height="76" rx="18" fill="#1b2733"/>' +
+      '<text x="38" y="50" font-size="32" fill="#56d364" text-anchor="middle" font-family="sans-serif">' + c + '</text></svg>';
+    return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+  }
+  function av(url, name) {
+    return '<img class="avatar" src="' + h(url || letter(name)) + '" onerror="this.onerror=null;this.src=\'' + letter(name) + '\'">';
+  }
+
+  var toastTimer;
+  function toast(msg) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.className = 'show';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = ''; }, 2200);
+  }
+
+  function findWatch(full) {
+    for (var i = 0; i < watch.length; i++) if (watch[i].full === full) return watch[i];
+    return null;
+  }
+  function updateBadge() {
+    var n = 0;
+    for (var i = 0; i < watch.length; i++) if (watch[i].hasUpdate) n++;
+    var b = $('tabBadge');
+    if (n > 0) { b.textContent = n > 99 ? '99+' : n; b.className = 'badge show'; }
+    else b.className = 'badge';
+  }
+
+  function saveWatch() {
+    try {
+      watch.sort(function (a, b) { return (b.hasUpdate ? 1 : 0) - (a.hasUpdate ? 1 : 0); });
+      A.writeJSON('gh_watch', watch);
+      if (Native && Native.saveWatch) {
+        var slim = [];
+        for (var i = 0; i < watch.length; i++) {
+          slim.push({ full: watch[i].full, name: watch[i].name, tag: watch[i].latest || watch[i].tag || '' });
+        }
+        Native.saveWatch(JSON.stringify(slim));
+      }
+    } catch (e) {}
+    updateBadge();
+  }
+
+  function pushHist(q) {
+    for (var i = hist.length - 1; i >= 0; i--) if (hist[i] === q) hist.splice(i, 1);
+    hist.unshift(q);
+    if (hist.length > 8) hist.length = 8;
+    A.writeJSON('gh_hist', hist);
+  }
+
+  function official(rels) {
+    var out = [];
+    for (var i = 0; i < rels.length; i++) {
+      if (rels[i].draft) continue;
+      if (cfg.officialOnly && rels[i].prerelease) continue;
+      out.push(rels[i]);
+    }
+    return out;
+  }
+
+  function skeleton(n) {
+    var s = '';
+    for (var i = 0; i < n; i++) {
+      s += '<div class="card"><div class="row"><div class="sk" style="width:38px;height:38px;border-radius:9px"></div>' +
+        '<div style="flex:1"><div class="sk" style="height:13px;width:62%"></div>' +
+        '<div class="sk" style="height:11px;width:92%;margin-top:7px"></div>' +
+        '<div class="sk" style="height:11px;width:44%;margin-top:5px"></div></div></div></div>';
+    }
+    return s;
+  }
+
+  function errBox(msg, btnText, act) {
+    return '<div class="empty"><span class="big">📡</span>' + h(msg) +
+      '<br><button class="btn" data-act="' + h(act) + '" style="margin-top:12px">' + h(btnText) + '</button>' +
+      '<br><span style="font-size:11px;color:#5d6b7a">可在设置里换 API 镜像，或填一个 GitHub Token 提高额度</span></div>';
+  }
+
+  /* ---------------- 顶栏状态 ---------------- */
+  function refreshStatus(ok) {
+    var dot = $('dot'), t = $('statusText');
+    if (ok === false) { dot.className = 'dot bad'; t.textContent = '镜像不可用'; return; }
+    var best = null;
+    for (var i = 0; i < cfg.api.length; i++) {
+      var m = cfg.api[i];
+      if (m.on === false || m.ok === false) continue;
+      if (!best || (m.ms && best.ms && m.ms < best.ms) || (!best.ms && m.ms)) best = m;
+    }
+    if (best && best.ms) {
+      dot.className = 'dot ok';
+      t.textContent = '在线 · ' + best.url.replace(/^https?:\/\//, '').replace(/\/$/, '') + ' · ' + best.ms + 'ms';
+    } else if (best) {
+      dot.className = 'dot ok';
+      t.textContent = '镜像就绪 · ' + best.url.replace(/^https?:\/\//, '').replace(/\/$/, '');
+    } else {
+      dot.className = 'dot';
+      t.textContent = '镜像待测';
+    }
+  }
+
+  /* ---------------- 渲染：发现 ---------------- */
+  function discQuery(kind) {
+    var now = new Date();
+    function d(n) {
+      var t = new Date(now.getTime() - n * 86400000);
+      return t.getFullYear() + '-' + pad(t.getMonth() + 1) + '-' + pad(t.getDate());
+    }
+    if (kind === 'trend') return { q: 'stars:>5000 pushed:>' + d(45), sort: 'stars' };
+    if (kind === 'updated') return { q: 'stars:>200 pushed:>' + d(5), sort: 'updated' };
+    return { q: 'created:>' + d(120) + ' stars:>20', sort: 'stars' };
+  }
+  function discTitle(k) {
+    return k === 'trend' ? '🔥 近期热门' : (k === 'updated' ? '🆕 最近更新' : '✨ 新项目');
+  }
+  function segBtn(v, label, act) {
+    var on = (act === 'disc' ? S.disc === v : false);
+    return '<button data-act="' + act + '" data-v="' + v + '" class="' + (on ? 'on' : '') + '">' + label + '</button>';
+  }
+
+  function repoCard(r, ctx) {
+    var full = r.full_name || '';
+    if (!full) return '';
+    var parts = full.split('/');
+    var w = findWatch(full);
+    var desc = r.description || '作者未填写简介';
+    var meta = '<span class="star">★ ' + A.fmtNum(r.stargazers_count) + '</span>';
+    if (r.language) meta += '<span>' + h(r.language) + '</span>';
+    if (r.pushed_at) meta += '<span>更新 ' + A.ago(r.pushed_at) + '</span>';
+    if (r.archived) meta += '<span style="color:#d29922">已归档</span>';
+    return '<div class="card">' +
+      '<div class="row" data-act="open" data-v="' + h(full) + '">' +
+      av(r.owner && r.owner.avatar_url, parts[1]) +
+      '<div style="flex:1;min-width:0">' +
+      '<div class="name">' + h(parts[0]) + '<span class="owner">/</span>' + h(parts[1]) + '</div>' +
+      '<p class="desc">' + h(desc) + '</p>' +
+      '<div class="meta">' + meta + '</div>' +
+      '</div></div>' +
+      '<div class="btns">' +
+      '<button class="btn sm ghost" data-act="open" data-v="' + h(full) + '">详情</button>' +
+      '<button class="btn sm ghost" data-act="open-ext" data-v="' + h(r.html_url || ('https://github.com/' + full)) + '">浏览器</button>' +
+      '<span style="flex:1"></span>' +
+      (w ? '<button class="btn sm primary" data-act="open" data-v="' + h(full) + '">已监控</button>'
+        : '<button class="btn sm" data-act="watch-add" data-v="' + h(full) + '">＋ 监控</button>') +
+      '</div></div>';
+  }
+
+  function viewDiscover() {
+    var k = S.disc, data = S.discData[k], err = S.discErr[k];
+    var html = '<div class="seg">' +
+      '<button data-act="disc" data-v="trend" class="' + (k === 'trend' ? 'on' : '') + '">热门榜</button>' +
+      '<button data-act="disc" data-v="updated" class="' + (k === 'updated' ? 'on' : '') + '">最近更新</button>' +
+      '<button data-act="disc" data-v="new" class="' + (k === 'new' ? 'on' : '') + '">新项目</button>' +
+      '</div>';
+    html += '<div class="hint">榜单来自 GitHub 搜索接口，自动走当前最快的 API 镜像。</div>';
+    if (S.discLoading === k) html += skeleton(5);
+    else if (err) html += errBox(err, '重新加载', 'disc-reload');
+    else if (!data) html += skeleton(5);
+    else {
+      html += '<div class="section-title">' + discTitle(k) + '<span class="act">' + data.length + ' 个</span></div>';
+      if (!data.length) html += '<div class="empty">这里暂时没有结果</div>';
+      for (var i = 0; i < data.length; i++) html += repoCard(data[i], 'disc');
+    }
+    return html;
+  }
+
+  /* ---------------- 渲染：搜索 ---------------- */
+  function viewSearch() {
+    var html = '<div class="searchbox">' +
+      '<input id="q" type="search" placeholder="软件名，或粘贴 github.com/作者/仓库" value="' + h(S.q) + '" data-act="noop">' +
+      '<button class="go" data-act="search">检索</button></div>' +
+      '<div class="hint">支持 <b>关键词</b>（如 shizuku / adblock / 开源阅读）、<b>项目网址</b>、<b>owner/repo</b> 三种写法。</div>';
+
+    if (hist.length) {
+      html += '<div class="chips">';
+      for (var i = 0; i < hist.length; i++) {
+        html += '<button class="chip" data-act="hist" data-v="' + h(hist[i]) + '">' + h(hist[i]) + '</button>';
+      }
+      html += '</div>';
+    }
+
+    if (S.searching) html += '<div style="margin-top:14px">' + skeleton(4) + '</div>';
+    else if (S.searchErr) html += errBox(S.searchErr, '重新检索', 'search');
+    else if (S.results.length) {
+      html += '<div class="section-title">搜索结果<span class="act">已加载 ' + S.results.length + ' 个</span></div>';
+      for (var j = 0; j < S.results.length; j++) html += repoCard(S.results[j], 'search');
+      if (S.hasMore) html += '<button class="btn" data-act="more" style="width:100%;padding:10px;margin-top:4px">加载更多</button>';
+    } else {
+      html += '<div class="empty"><span class="big">🔍</span>输入软件名或项目网址开始检索<br>' +
+        '<span style="font-size:11.5px">例：Shizuku、https://github.com/RikkaApps/Shizuku</span></div>';
+    }
+    return html;
+  }
+
+  /* ---------------- 渲染：监控 ---------------- */
+  function viewWatch() {
+    var n = watch.length, up = 0;
+    for (var i = 0; i < n; i++) if (watch[i].hasUpdate) up++;
+    var html = '<div class="summary">' +
+      '<div class="col"><div class="n">' + up + '</div><div class="lab">待更新</div></div>' +
+      '<div class="col"><div class="n">' + n + '</div><div class="lab">已监控</div></div>' +
+      '<div class="grow"></div>' +
+      '<button class="btn primary" data-act="check-all">' + (S.checking ? '检查中 ' + S.checkDone + '/' + S.checkTotal : '↻ 全部检查') + '</button>' +
+      '</div>';
+
+    if (!n) {
+      return html + '<div class="empty"><span class="big">📡</span>还没有监控任何项目<br>' +
+        '在搜索页找到项目后点“＋ 监控”<br>' +
+        '<button class="btn primary" data-act="tab" data-v="search" style="margin-top:14px">去搜索</button></div>';
+    }
+
+    for (var k = 0; k < watch.length; k++) {
+      var w = watch[k];
+      var statusPill = '';
+      if (w.hasUpdate) statusPill = '<span class="pill green">新版本 ' + h(w.latest) + '</span>';
+      else if (w.status === 'none') statusPill = '<span class="pill gray">无 Release</span>';
+      else if (w.status === 'pre') statusPill = '<span class="pill" style="color:#d29922;border-color:#5a4310">仅预发布</span>';
+      else if (w.status === 'err') statusPill = '<span class="pill red">检查失败</span>';
+      else if (w.latest) statusPill = '<span class="pill gray">已是最新</span>';
+      else statusPill = '<span class="pill gray">未检查</span>';
+
+      var pair = '';
+      if (w.hasUpdate && w.tag && w.latest) {
+        pair = '<div class="pair"><span class="from">' + h(w.tag) + '</span><span class="arrow">→</span>' +
+          '<span class="to">' + h(w.latest) + '</span></div>';
+      } else if (w.localVer && w.latest) {
+        pair = '<div class="pair"><span class="from">本机 ' + h(w.localVer) + '</span><span class="arrow">→</span>' +
+          '<span class="to">' + h(w.latest) + '</span></div>';
+      }
+
+      html += '<div class="card ' + (w.hasUpdate ? 'new' : '') + '">' +
+        '<div class="row" data-act="open" data-v="' + h(w.full) + '">' +
+        av(w.avatar, w.name) +
+        '<div style="flex:1;min-width:0">' +
+        '<div class="name">' + h(w.name) + '<span class="owner">/' + h(w.full.split('/')[0]) + '</span></div>' +
+        '<div class="tagline">' + statusPill +
+        (w.pkg ? '<span class="pill blue">' + h(w.pkg) + '</span>' : '') + '</div>' + pair +
+        '<div class="meta"><span>检查 ' + (w.checkAt ? A.ago(new Date(w.checkAt).toISOString()) : '未检查') + '</span>' +
+        '<span class="star">★ ' + A.fmtNum(w.stars) + '</span></div>' +
+        '</div></div>' +
+        '<div class="btns">' +
+        '<button class="btn sm" data-act="check" data-v="' + h(w.full) + '">检查更新</button>' +
+        '<button class="btn sm ghost" data-act="open" data-v="' + h(w.full) + '">详情／下载</button>' +
+        '<span style="flex:1"></span>' +
+        '<button class="btn sm ghost" data-act="watch-del" data-v="' + h(w.full) + '">移除</button>' +
+        '</div></div>';
+    }
+    return html;
+  }
+
+  /* ---------------- 渲染：设置 ---------------- */
+  function mirrorRows(kind) {
+    var list = cfg[kind], html = '';
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      var label = m.url || '直连 GitHub（不走反代）';
+      var stat = '未测';
+      var cls = '';
+      if (m.ok === false) { stat = '不可用'; cls = 'fail'; }
+      else if (m.ok) {
+        cls = 'fast';
+        stat = kind === 'dl' ? ((m.spd || 0) + ' KB/s') : ((m.ms || 0) + ' ms');
+      }
+      var chosen = (kind === 'dl' && cfg.dlPick === m.url);
+      html += '<div class="mrow">' +
+        '<div class="switch ' + (m.on === false ? '' : 'on') + '" data-act="mirror-toggle" data-k="' + kind + '" data-i="' + i + '"></div>' +
+        '<div class="u">' + h(label) + (chosen ? ' <span class="pill green">当前</span>' : '') + '</div>' +
+        '<div class="ms ' + cls + '">' + stat + '</div>' +
+        (kind === 'dl' ? '<button class="mini" data-act="mirror-pick" data-v="' + h(m.url) + '">选用</button>' : '') +
+        (m.url ? '<button class="del" data-act="mirror-del" data-k="' + kind + '" data-i="' + i + '">×</button>' : '') +
+        '</div>';
+    }
+    return html;
+  }
+
+  function viewSettings() {
+    var html = '';
+    html += '<div class="section-title">GitHub 账号</div>';
+    html += accountCard();
+
+    html += '<div class="section-title">自动检查</div>';
+    html += '<div class="card">' +
+      '<div class="set-item"><div class="lab"><b>检查间隔</b><span>后台定时巡检已监控项目</span></div>' +
+      '<div style="display:flex;gap:4px">' +
+      [0, 3, 6, 12, 24].map(function (v) {
+        return '<button class="mini ' + (cfg.interval === v ? 'on' : '') + '" data-act="interval" data-v="' + v + '" style="' +
+          (cfg.interval === v ? 'background:#14361f;border-color:#2b6b3a;color:#56d364' : '') + '">' + (v === 0 ? '关' : v + 'h') + '</button>';
+      }).join('') +
+      '</div></div>' +
+      '<div class="set-item"><div class="lab"><b>版本提醒</b><span>发现新版本时发系统通知</span></div>' +
+      '<div class="switch ' + (cfg.notify ? 'on' : '') + '" data-act="toggle" data-k="notify"></div></div>' +
+      '<div class="set-item"><div class="lab"><b>只看正式版</b><span>忽略 pre-release 预发布版本</span></div>' +
+      '<div class="switch ' + (cfg.officialOnly ? 'on' : '') + '" data-act="toggle" data-k="officialOnly"></div></div>' +
+      '</div>';
+
+    html += '<div class="section-title">API 镜像<span class="act" data-act="mirror-test">测速</span></div>';
+    html += '<div class="card">' + mirrorRows('api') +
+      '<div class="addrow"><input id="addApi" placeholder="自定义 API 镜像，如 https://api.xxx.com"><button class="btn sm" data-act="add-mirror" data-k="api">添加</button></div>' +
+      '</div>';
+
+    html += '<div class="section-title">下载加速器<span class="act" data-act="mirror-test">测速</span></div>';
+    html += '<div class="card">' + mirrorRows('dl') +
+      '<div class="addrow"><input id="addDl" placeholder="反代前缀，如 https://ghproxy.xxx/"><button class="btn sm" data-act="add-mirror" data-k="dl">添加</button></div>' +
+      '<div class="hint" style="margin-top:6px">下载时自动走测速最快的线路，也可在上面点“选用”固定一条。</div>' +
+      '</div>';
+
+    html += '<div class="section-title">数据</div>';
+    html += '<div class="card">' +
+      '<div class="set-item"><div class="lab"><b>清空接口缓存</b><span>接口异常时试一下</span></div>' +
+      '<button class="btn sm" data-act="clear-cache">清理</button></div>' +
+      '<div class="set-item"><div class="lab"><b>监控项</b><span>共 ' + watch.length + ' 个</span></div>' +
+      '<button class="btn sm danger" data-act="clear-watch">清空</button></div>' +
+      '</div>';
+
+    html += '<div class="foot">GitHub雷达 1.1<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
+    return html;
+  }
+
+  /* ---------------- 主渲染 ---------------- */
+  function render() {
+    var tabs = document.querySelectorAll('.tabbar button');
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].className = tabs[i].getAttribute('data-v') === S.tab ? 'on' : '';
+    }
+    var v = $('view');
+    if (S.tab === 'discover') v.innerHTML = viewDiscover();
+    else if (S.tab === 'search') v.innerHTML = viewSearch();
+    else if (S.tab === 'watch') v.innerHTML = viewWatch();
+    else v.innerHTML = viewSettings();
+    updateBadge();
+    refreshStatus();
+    if (S.tab === 'discover' && !S.discData[S.disc] && !S.discErr[S.disc] && !S.discLoading) loadDisc();
+  }
+
+  /* ---------------- Markdown ---------------- */
+  function inlineMd(t) {
+    var s = h(t);
+    s = s.replace(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g, '<a href="#" data-act="open-ext" data-v="$1">🖼 查看图片</a>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="#" data-act="open-ext" data-v="$2">$1</a>');
+    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+    s = s.replace(/~~([^~]+)~~/g, '<s>$1</s>');
+    return s;
+  }
+
+  function md(src) {
+    var text = String(src || '').replace(/\r/g, '');
+    var lines = text.split('\n');
+    var out = [], inCode = false, inList = false, buf = [];
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (/^\s*```/.test(ln)) {
+        if (inCode) { out.push('<pre><code>' + h(buf.join('\n')) + '</code></pre>'); buf = []; inCode = false; }
+        else inCode = true;
+        continue;
+      }
+      if (inCode) { buf.push(ln); continue; }
+      if (!ln.trim()) { if (inList) { out.push('</ul>'); inList = false; } continue; }
+      if (/^\s*[-*+]\s+/.test(ln)) {
+        if (!inList) { out.push('<ul>'); inList = true; }
+        out.push('<li>' + inlineMd(ln.replace(/^\s*[-*+]\s+/, '')) + '</li>');
+        continue;
+      }
+      if (inList) { out.push('</ul>'); inList = false; }
+      if (/^#{1,6}\s+/.test(ln)) { out.push('<h4>' + inlineMd(ln.replace(/^#{1,6}\s+/, '')) + '</h4>'); continue; }
+      if (/^>\s?/.test(ln)) { out.push('<blockquote>' + inlineMd(ln.replace(/^>\s?/, '')) + '</blockquote>'); continue; }
+      if (/^\s*(---+|\*\*\*+)\s*$/.test(ln)) { out.push('<hr>'); continue; }
+      if (/^\s*\|.*\|\s*$/.test(ln)) { out.push('<p style="color:#8b98a6;font-size:11.5px">' + inlineMd(ln) + '</p>'); continue; }
+      out.push('<p>' + inlineMd(ln) + '</p>');
+    }
+    if (inList) out.push('</ul>');
+    if (inCode) out.push('<pre><code>' + h(buf.join('\n')) + '</code></pre>');
+    return out.join('');
+  }
+
+  /* ---------------- 详情 ---------------- */
+  function openRepo(full) {
+    S.detail = full;
+    S.detailRepo = null;
+    S.detailRels = [];
+    S.detailErr = '';
+    S.showReadme = false;
+    S.readme = null;
+    S.releasesAll = false;
+    $('sheet').className = 'open';
+    renderSheet();
+    A.getRepo(cfg, full).then(function (r) {
+      if (!r || !r.full_name) { S.detailErr = '接口返回异常'; renderSheet(); return; }
+      S.detailRepo = r;
+      renderSheet();
+      A.getReleases(cfg, full, 12).then(function (rels) {
+        S.detailRels = rels || [];
+        renderSheet();
+        refreshStatus(true);
+      }).catch(function (e) {
+        S.detailRels = [];
+        renderSheet();
+      });
+    }).catch(function (e) {
+      S.detailErr = (e && e.code === 404) ? '项目不存在，或链接格式不对' : ((e && e.message) || '加载失败');
+      renderSheet();
+      refreshStatus(false);
+    });
+  }
+
+  function closeDetail() {
+    $('sheet').className = '';
+    S.detail = null;
+  }
+
+  function bestAsset(assets) {
+    var apks = [], i;
+    for (i = 0; i < assets.length; i++) if (/\.apk$/i.test(assets[i].name)) apks.push(assets[i]);
+    if (apks.length) {
+      var abi = (DEVICE_ABI || '').toLowerCase();
+      if (abi) {
+        for (i = 0; i < apks.length; i++) {
+          var n0 = apks[i].name.toLowerCase();
+          if (n0.indexOf(abi) >= 0 && n0.indexOf('debug') < 0) return { a: apks[i], apk: true };
+        }
+      }
+      for (i = 0; i < apks.length; i++) if (/universal/i.test(apks[i].name)) return { a: apks[i], apk: true };
+      for (i = 0; i < apks.length; i++) if (!/debug|dev|test/i.test(apks[i].name)) return { a: apks[i], apk: true };
+      return { a: apks[0], apk: true };
+    }
+    for (i = 0; i < assets.length; i++) if (/\.(zip|apks|aab)$/i.test(assets[i].name)) return { a: assets[i], apk: false };
+    return assets.length ? { a: assets[0], apk: false } : null;
+  }
+
+  function assetRows(assets) {
+    var html = '';
+    for (var i = 0; i < assets.length; i++) {
+      var a = assets[i];
+      var isApk = /\.apk$/i.test(a.name);
+      var abi = '';
+      var n = a.name.toLowerCase();
+      if (/arm64/.test(n)) abi = 'arm64';
+      else if (/armeabi|armv7/.test(n)) abi = 'arm32';
+      else if (/x86_64|x64/.test(n)) abi = 'x86_64';
+      else if (/universal/.test(n)) abi = '通用';
+      html += '<div class="asset">' +
+        '<div class="f"><b>' + h(a.name) + '</b><span>' + A.fmtSize(a.size) +
+        (abi ? ' · ' + abi : '') +
+        (a.download_count ? ' · ' + A.fmtNum(a.download_count) + ' 次下载' : '') + '</span></div>' +
+        '<button class="btn sm ' + (isApk ? 'primary' : '') + '" data-act="dl" data-u="' + h(a.browser_download_url) +
+        '" data-n="' + h(a.name) + '" data-apk="' + (isApk ? '1' : '0') + '">' + (isApk ? '安装' : '下载') + '</button>' +
+        '</div>';
+    }
+    return html;
+  }
+
+  function releaseBlock(rel, primary) {
+    var tag = rel.tag_name || '';
+    var assets = rel.assets || [];
+    var html = '<div class="rel">';
+    html += '<div class="v">' + h(tag) + ' ' +
+      (rel.prerelease ? '<span class="pill" style="color:#d29922;border-color:#5a4310">预发布</span>'
+        : '<span class="pill green">正式版</span>') + '</div>';
+    html += '<div class="d">' + (rel.published_at ? A.ago(rel.published_at) : '') +
+      (rel.name && rel.name !== tag ? ' · ' + h(rel.name) : '') + '</div>';
+
+    if (primary && assets.length) {
+      var best = bestAsset(assets);
+      if (best) {
+        html += '<div style="margin:9px 0 3px"><button class="btn primary" style="width:100%;padding:10px" data-act="dl"' +
+          ' data-u="' + h(best.a.browser_download_url) + '" data-n="' + h(best.a.name) + '" data-apk="' + (best.apk ? '1' : '0') + '">' +
+          (best.apk ? '⬇ 下载并安装 ' : '⬇ 下载 ') + h(tag) + ' · ' + A.fmtSize(best.a.size) + '</button></div>';
+      }
+    }
+
+    if (rel.body) {
+      html += '<div class="md notes" id="relNotes">' + md(rel.body) + '</div>';
+      if (String(rel.body).length > 120) {
+        html += '<button class="btn ghost sm" data-act="notes-more" style="padding:4px 0;color:#6cb6ff">展开全文 ▾</button>';
+      }
+    } else {
+      html += '<div class="d">该版本没有填写更新说明</div>';
+    }
+    if (assets.length) html += assetRows(assets);
+    return html + '</div>';
+  }
+
+  function renderSheet() {
+    var body = $('sheetBody');
+    if (!S.detail) { body.innerHTML = ''; return; }
+    $('sheetTitle').textContent = S.detail;
+
+    if (S.detailErr) {
+      body.innerHTML = errBox(S.detailErr + '（' + S.detail + '）', '在浏览器打开',
+        'open-ext-fixed');
+      return;
+    }
+    if (!S.detailRepo) {
+      body.innerHTML = '<div class="sk" style="height:76px;border-radius:14px;margin-bottom:10px"></div>' + skeleton(2);
+      return;
+    }
+
+    var r = S.detailRepo;
+    var full = r.full_name || S.detail;
+    var w = findWatch(full);
+    var rels = S.detailRels || [];
+    var latest = rels.length ? rels[0] : null;
+    var html = '';
+
+    html += '<div class="repo-head">' + av(r.owner && r.owner.avatar_url, r.name) +
+      '<div style="flex:1;min-width:0"><div class="name">' + h(full) + '</div>' +
+      '<div class="meta">' + (r.language ? '<span>' + h(r.language) + '</span>' : '') +
+      '<span>更新 ' + A.ago(r.pushed_at) + '</span>' + (r.archived ? '<span style="color:#d29922">已归档</span>' : '') +
+      '</div></div></div>';
+
+    html += '<p class="desc" style="-webkit-line-clamp:8">' + h(r.description || '作者未填写简介') + '</p>';
+    if (r.topics && r.topics.length) {
+      html += '<div class="tagline">';
+      for (var t = 0; t < Math.min(6, r.topics.length); t++) {
+        html += '<span class="pill blue" data-act="topic" data-v="' + h(r.topics[t]) + '">#' + h(r.topics[t]) + '</span>';
+      }
+      html += '</div>';
+    }
+
+    html += '<div class="stats">' +
+      '<div class="stat"><b>' + A.fmtNum(r.stargazers_count) + '</b><span>Stars</span></div>' +
+      '<div class="stat"><b>' + A.fmtNum(r.forks_count) + '</b><span>Forks</span></div>' +
+      '<div class="stat"><b>' + A.fmtNum(r.open_issues_count) + '</b><span>Issues</span></div>' +
+      '</div>';
+
+    html += '<div class="btns">' +
+      (w ? '<button class="btn primary" data-act="watch-del" data-v="' + h(full) + '">✓ 已监控 · 点此取消</button>'
+        : '<button class="btn primary" data-act="watch-add" data-v="' + h(full) + '">＋ 加入监控</button>') +
+      '<button class="btn" data-act="open-ext" data-v="' + h(r.html_url || ('https://github.com/' + full)) + '">GitHub 页面</button>' +
+      '</div>';
+
+    html += '<div class="btns">' +
+      '<button class="btn ghost" data-act="bind-app" data-v="' + h(full) + '">' +
+      (w && w.pkg ? '📱 已绑定 ' + h(w.pkg) + '（本机 v' + h(w.localVer || '?') + '）' : '📱 绑定本机已装应用，核对版本') +
+      '</button></div>';
+
+    html += '<div class="section-title">最新发布<span class="act">' +
+      (rels.length ? rels.length + ' 个版本' : '') + '</span></div>';
+    if (!latest) {
+      html += '<div class="rel"><div class="v none">该项目没有发布 Release</div>' +
+        '<div class="d">Go 项目/库类仓库常见这种情况，可看 README 的安装方式</div></div>';
+    } else {
+      html += releaseBlock(latest, true);
+    }
+
+    if (rels.length > 1) {
+      html += '<div class="section-title">历史版本<span class="act" data-act="rel-toggle">' +
+        (S.releasesAll ? '收起' : '展开全部') + '</span></div>';
+      var list = S.releasesAll ? rels.slice(1) : rels.slice(1, 3);
+      for (var i = 0; i < list.length; i++) html += releaseBlock(list[i], false);
+      if (!S.releasesAll && rels.length > 3) {
+        html += '<button class="btn ghost sm" data-act="rel-toggle">查看全部 ' + (rels.length - 1) + ' 个历史版本</button>';
+      }
+    }
+
+    html += '<div class="section-title">README<span class="act" data-act="load-readme">' +
+      (S.readme == null ? '加载' : '刷新') + '</span></div>';
+    html += '<div class="card"><div class="md" id="readmeBox">' +
+      (S.readme == null ? '<span style="color:#5d6b7a;font-size:12px">点右上角加载项目说明</span>' : md(S.readme)) +
+      '</div></div>';
+
+    html += '<div class="foot">数据来自 GitHub API · 经镜像加速</div>';
+    body.innerHTML = html;
+  }
+
+  /* ---------------- 数据流 ---------------- */
+  function loadDisc() {
+    var k = S.disc;
+    S.discLoading = k;
+    delete S.discErr[k];
+    render();
+    var q = discQuery(k);
+    A.search(cfg, q.q, q.sort, 'desc', 1).then(function (d) {
+      S.discData[k] = (d && d.items) || [];
+      S.discLoading = null;
+      render();
+      refreshStatus(true);
+    }).catch(function (e) {
+      S.discErr[k] = e.message || '加载失败';
+      S.discLoading = null;
+      render();
+      refreshStatus(false);
+    });
+  }
+
+  function doSearch() {
+    var raw = String(S.q || '').trim();
+    if (!raw) { toast('请输入软件名或项目网址'); return; }
+    pushHist(raw);
+    var p = A.parseRepoInput(raw);
+    if (p) { openRepo(p.owner + '/' + p.repo); return; }
+    S.searching = true;
+    S.searchErr = '';
+    S.results = [];
+    S.page = 1;
+    render();
+    A.searchRepos(cfg, raw, 1).then(function (d) {
+      S.searching = false;
+      if (!d || !d.items) { S.searchErr = '接口返回异常'; }
+      else {
+        S.results = d.items;
+        S.hasMore = d.items.length >= 20;
+      }
+      render();
+      refreshStatus(true);
+    }).catch(function (e) {
+      S.searching = false;
+      S.searchErr = e.message || '检索失败';
+      render();
+      refreshStatus(false);
+    });
+  }
+
+  function loadMore() {
+    S.page++;
+    render();
+    A.searchRepos(cfg, S.q.trim(), S.page).then(function (d) {
+      if (d && d.items) {
+        S.results = S.results.concat(d.items);
+        S.hasMore = d.items.length >= 20;
+      } else S.hasMore = false;
+      render();
+    }).catch(function (e) {
+      S.page--;
+      toast('加载失败：' + e.message);
+      render();
+    });
+  }
+
+  function addWatch(full) {
+    if (findWatch(full)) { toast('已经在监控列表里了'); return; }
+    toast('正在读取最新版本…');
+    A.getReleases(cfg, full, 3).then(function (rels) {
+      var list = official(rels || []);
+      var latest = list.length ? list[0] : null;
+      var r = (S.detailRepo && S.detailRepo.full_name === full) ? S.detailRepo : null;
+      var parts = full.split('/');
+      watch.unshift({
+        full: full,
+        name: parts[1],
+        avatar: r && r.owner ? r.owner.avatar_url : '',
+        desc: r ? (r.description || '') : '',
+        stars: r ? r.stargazers_count : 0,
+        tag: latest ? latest.tag_name : '',
+        latest: latest ? latest.tag_name : '',
+        notes: latest ? String(latest.body || '').slice(0, 4000) : '',
+        assets: latest ? latest.assets : [],
+        html_url: 'https://github.com/' + full,
+        checkAt: Date.now(),
+        hasUpdate: false,
+        status: latest ? 'ok' : 'none',
+        pkg: '',
+        localVer: ''
+      });
+      saveWatch();
+      render();
+      if ($('sheet').className === 'open') renderSheet();
+      toast('已加入监控' + (latest ? '：' + latest.tag_name : '（暂无 Release）'));
+    }).catch(function (e) {
+      toast('加入失败：' + (e.message || ''));
+    });
+  }
+
+  function delWatch(full) {
+    for (var i = 0; i < watch.length; i++) {
+      if (watch[i].full === full) { watch.splice(i, 1); break; }
+    }
+    saveWatch();
+    render();
+    if ($('sheet').className === 'open') renderSheet();
+    toast('已移除监控');
+  }
+
+  function checkOne(full, silent) {
+    var it = findWatch(full);
+    if (!it) return Promise.resolve();
+    return A.getReleases(cfg, full, 5).then(function (rels) {
+      var rawList = rels || [];
+      var list = official(rawList);
+      var latest = list.length ? list[0] : null;
+      it.checkAt = Date.now();
+      if (!latest) {
+        it.status = rawList.length ? 'pre' : 'none';
+        it.hasUpdate = false;
+      } else {
+        it.status = 'ok';
+        it.latest = latest.tag_name;
+        it.notes = String(latest.body || '').slice(0, 4000);
+        it.assets = latest.assets || [];
+        it.hasUpdate = latest.tag_name !== it.tag;
+      }
+      saveWatch();
+      if (it.hasUpdate && cfg.notify && Native && Native.notifyUpdate) {
+        try { Native.notifyUpdate(it.full + ' 有新版本', it.tag + ' → ' + it.latest); } catch (e) {}
+      }
+      if (!silent) {
+        toast(it.hasUpdate ? ('发现新版本 ' + it.latest) : (it.status === 'none' ? '暂无 Release' : (it.status === 'pre' ? '只有预发布版本' : '已是最新')));
+        render();
+        if ($('sheet').className === 'open') renderSheet();
+      }
+      refreshStatus(true);
+      return it;
+    }).catch(function (e) {
+      it.checkAt = Date.now();
+      it.status = 'err';
+      saveWatch();
+      if (!silent) toast('检查失败：' + (e.message || ''));
+      refreshStatus(false);
+    });
+  }
+
+  function checkAll(silent) {
+    if (S.checking) { toast('正在检查中…'); return; }
+    if (!watch.length) { toast('监控列表是空的'); return; }
+    S.checking = true;
+    S.checkDone = 0;
+    S.checkTotal = watch.length;
+    render();
+    var idx = 0;
+    var snapshot = watch.slice();
+    function next() {
+      if (idx >= snapshot.length) {
+        S.checking = false;
+        saveWatch();
+        render();
+        if (!silent) toast('检查完成');
+        return;
+      }
+      var item = snapshot[idx++];
+      checkOne(item.full, true).then(function () {
+        S.checkDone = idx;
+        if (S.tab === 'watch') render();
+        setTimeout(next, 320);
+      });
+    }
+    next();
+  }
+
+  /* ---------------- 下载 ---------------- */
+  function hostOf(u) {
+    return String(u || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
+  }
+
+  function downloadAsset(url, name, isApk) {
+    var finalUrl = A.dlUrl(cfg, url);
+    if (!Native || !Native.download) {
+      window.open(finalUrl);
+      return;
+    }
+    var m = A.pickDl(cfg);
+    var id = Native.download(finalUrl, name, isApk ? 'application/vnd.android.package-archive' : '', isApk ? '1' : '0');
+    if (!id || id === '0') { toast('下载任务创建失败'); return; }
+    toast('线路：' + (m && m.url ? hostOf(m.url) : '直连 GitHub'));
+    trackDownload(id, name, isApk);
+  }
+
+  function trackDownload(id, name, isApk) {
+    var bar = $('dlbar');
+    bar.className = 'dlbar show';
+    bar.innerHTML = '<div class="txt">' + h(name) + '</div><div class="bar"><i></i></div><div class="txt" style="max-width:52px" id="dlPct">0%</div>';
+    var timer = setInterval(function () {
+      var st = {};
+      try { st = JSON.parse(Native.dlStatus(id) || '{}'); } catch (e) {}
+      var pct = st.t > 0 ? Math.min(100, Math.round(st.d / st.t * 100)) : 0;
+      var iEl = bar.getElementsByTagName('i')[0];
+      if (iEl) iEl.style.width = pct + '%';
+      var pEl = $('dlPct');
+      if (pEl) pEl.textContent = pct + '%';
+      if (st.s === 8) {
+        clearInterval(timer);
+        bar.className = 'dlbar';
+        toast(isApk ? '下载完成，正在调起安装…' : '下载完成，可在“下载”目录查看');
+      } else if (st.s === 16) {
+        clearInterval(timer);
+        bar.className = 'dlbar';
+        toast('下载失败，去设置里换个加速线路再试');
+      }
+    }, 900);
+  }
+
+  /* ---------------- 本机应用绑定 ---------------- */
+  function appRowsHtml(filter) {
+    var f = String(filter || '').toLowerCase();
+    var html = '', n = 0;
+    for (var i = 0; i < S.apps.length; i++) {
+      var a = S.apps[i];
+      if (f && (String(a.name) + ' ' + a.pkg).toLowerCase().indexOf(f) < 0) continue;
+      n++;
+      if (n > 150) break;
+      html += '<div class="approw" data-act="pick-app" data-v="' + h(a.pkg) + '" data-n="' + h(a.name) + '" data-ver="' + h(a.ver) + '">' +
+        '<div class="nm">' + h(a.name) + '<div class="pk">' + h(a.pkg) + ' · v' + h(a.ver) + '</div></div>' +
+        '<button class="mini">绑定</button></div>';
+    }
+    if (!n) html += '<div class="empty">没有匹配的应用</div>';
+    return html;
+  }
+
+  function openAppPicker(full) {
+    if (!Native || !Native.listApps) { toast('该功能需要在本 App 内使用'); return; }
+    S.pickerFull = full;
+    try { S.apps = JSON.parse(Native.listApps() || '[]'); } catch (e) { S.apps = []; }
+    $('pickerTitle').textContent = '绑定已装应用（共 ' + S.apps.length + ' 个）';
+    $('pickerList').innerHTML = '<input id="appFilter" placeholder="搜索应用名或包名">' +
+      '<div id="appRows">' + appRowsHtml('') + '</div>';
+    $('picker').className = 'open';
+    var inp = $('appFilter');
+    if (inp) inp.oninput = function () { $('appRows').innerHTML = appRowsHtml(this.value); };
+  }
+
+  function closePicker() { $('picker').className = ''; }
+
+  /* ---------------- 设置操作 ---------------- */
+  function runTest() {
+    toast('正在测速，请稍候…');
+    var dots = 0;
+    var tick = setInterval(function () { dots = (dots + 1) % 4; toast('正在测速' + new Array(dots + 1).join('.')); }, 900);
+    A.testAll(cfg).then(function (res) {
+      clearInterval(tick);
+      cfg = A.cfg.load();
+      var best = res.dl && res.dl.length ? res.dl[0] : null;
+      toast(best ? ('最快线路：' + hostOf(best.url) + ' ' + (best.spd || 0) + 'KB/s') : '测速完成，暂无可用线路');
+      render();
+      refreshStatus();
+    }).catch(function () {
+      clearInterval(tick);
+      toast('测速失败');
+    });
+  }
+
+  function applyAlarm() {
+    if (Native && Native.setAlarm) {
+      try { Native.setAlarm(cfg.interval || 0); } catch (e) {}
+    }
+  }
+
+  /* ---------------- GitHub 登录 ---------------- */
+  function accountCard() {
+    if (cfg.token && cfg.user) {
+      var u = cfg.user;
+      var rate = cfg.rate ? (' · 额度 ' + cfg.rate.remaining + '/' + cfg.rate.limit) : '';
+      return '<div class="card"><div class="row">' + av(u.avatar_url, u.login) +
+        '<div style="flex:1;min-width:0"><div class="name">' + h(u.name || u.login) + '</div>' +
+        '<div class="meta"><span>@' + h(u.login) + '</span><span>' + h(rate.replace(' · ', '')) + '</span></div></div></div>' +
+        '<div class="btns"><button class="btn sm" data-act="rate-refresh">刷新额度</button>' +
+        '<span style="flex:1"></span><button class="btn sm ghost" data-act="logout">退出登录</button></div></div>';
+    }
+    return '<div class="card">' +
+      '<div style="font-size:12px;color:#8b98a6;line-height:1.7">登录后接口额度从 60 次/小时提到 5000 次/小时，监控项多也不会被限流。</div>' +
+      '<div class="addrow" style="margin-top:9px"><input id="token" type="password" placeholder="粘贴 Personal Access Token" value="">' +
+      '<button class="btn sm primary" data-act="token-save">登录</button></div>' +
+      '<div class="btns" style="margin-top:8px">' +
+      '<button class="btn sm" data-act="device-login">设备码登录（OAuth）</button>' +
+      '<button class="btn sm ghost" data-act="token-help">怎么获取 Token</button></div>' +
+      '<div class="hint" style="margin-top:8px">Token 只存在本机，不会上传任何服务器。</div></div>';
+  }
+
+  function copyText(t) {
+    var ok = false;
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = t;
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, t.length);
+      ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (e) { ok = false; }
+    return ok;
+  }
+
+  function finishLogin(token, fromDevice) {
+    if (!token) return;
+    toast('正在校验账号…');
+    A.verifyToken(token, cfg).then(function (r) {
+      if (r.ok && r.user) {
+        cfg.token = token;
+        cfg.user = r.user;
+        A.cfg.save(cfg);
+        A.clearCache();
+        if (S.dev) { clearTimeout(S.devTimer); S.dev = null; S.devErr = ''; }
+        if ($('picker').className === 'open') closePicker();
+        render();
+        toast('登录成功：@' + r.user.login);
+        refreshRate();
+      } else if (r.code === 401) {
+        S.devErr = 'Token 无效或已过期';
+        if (S.dev) renderDevice();
+        toast('Token 无效或已过期');
+      } else {
+        toast('校验失败：网络或接口镜像不可用');
+      }
+    });
+  }
+
+  function refreshRate() {
+    if (!cfg.token) return;
+    A.getRate(cfg).then(function (rate) {
+      if (!rate) return;
+      cfg.rate = { remaining: rate.remaining, limit: rate.limit, reset: rate.reset };
+      A.cfg.save(cfg);
+      if (S.tab === 'settings') render();
+    });
+  }
+
+  function logout() {
+    cfg.token = '';
+    cfg.user = null;
+    cfg.rate = null;
+    A.cfg.save(cfg);
+    A.clearCache();
+    render();
+    toast('已退出登录');
+  }
+
+  function startDeviceLogin() {
+    $('pickerTitle').textContent = 'GitHub 设备码登录';
+    $('picker').className = 'open';
+    S.dev = null;
+    S.devErr = '';
+    renderDevice();
+  }
+
+  function renderDevice() {
+    var list = $('pickerList');
+    if (!S.dev) {
+      list.innerHTML =
+        '<div class="hint" style="margin:0 0 10px">设备码登录需要在 GitHub 上建一个 OAuth App 拿 Client ID（一次性，之后一直复用）：<br>' +
+        'GitHub → Settings → Developer settings → OAuth Apps → <b>New OAuth App</b>，Homepage 与回调地址随便填；创建后在应用设置里勾选 <b>Enable Device Flow</b>，再把 <b>Client ID</b> 复制过来。</div>' +
+        '<div class="addrow"><input id="clientId" placeholder="OAuth App 的 Client ID" value="' + h(cfg.clientId || '') + '">' +
+        '<button class="btn sm primary" data-act="device-start">获取设备码</button></div>' +
+        '<div class="btns" style="margin-top:10px"><button class="btn sm" data-act="device-create">去创建 OAuth App</button>' +
+        '<button class="btn ghost sm" data-act="token-help">改用 Token</button></div>' +
+        (S.devErr ? '<div class="hint" style="color:#f85149">' + h(S.devErr) + '</div>' : '');
+      return;
+    }
+    var d = S.dev;
+    list.innerHTML =
+      '<div style="text-align:center;padding:4px 0 2px"><div class="devcode">' + h(d.user_code) + '</div>' +
+      '<div class="hint" style="text-align:center;margin:0">在 GitHub 页面输入这串代码并点 Authorize</div></div>' +
+      '<div class="btns" style="margin-top:12px"><button class="btn primary" style="flex:1" data-act="device-open">复制代码并打开 GitHub</button></div>' +
+      '<div class="hint" id="devStatus" style="margin-top:10px;text-align:center">' +
+      (S.devErr ? '<span style="color:#f85149">' + h(S.devErr) + '</span>' : '等待授权中，完成后自动登录…') + '</div>' +
+      '<div class="btns" style="margin-top:6px"><button class="btn ghost sm" data-act="device-cancel" style="flex:1">取消登录</button></div>';
+  }
+
+  function pollDevice(interval) {
+    clearTimeout(S.devTimer);
+    if (!S.dev) return;
+    S.devTimer = setTimeout(function () {
+      A.devicePoll(cfg.clientId, S.dev.device_code).then(function (r) {
+        if (r.access_token) { finishLogin(r.access_token, true); return; }
+        if (r.error === 'authorization_pending') { pollDevice(interval); return; }
+        if (r.error === 'slow_down') { pollDevice(interval + 5); return; }
+        if (r.error === 'expired_token') { S.devErr = '设备码已过期，请重新获取'; renderDevice(); return; }
+        if (r.error === 'access_denied') { S.devErr = '你取消了授权'; renderDevice(); return; }
+        S.devErr = r.error_description || r.error || '授权失败';
+        renderDevice();
+      }).catch(function (e) {
+        S.devErr = e.message || '请求失败';
+        renderDevice();
+      });
+    }, Math.max(5, interval) * 1000);
+  }
+
+  /* ---------------- 事件分发 ---------------- */
+  function handle(act, el) {
+    var v = el.getAttribute('data-v') || '';
+    if (act === 'noop') return;
+    if (act === 'tab') { S.tab = v; render(); window.scrollTo(0, 0); return; }
+    if (act === 'disc') { S.disc = v; render(); return; }
+    if (act === 'disc-reload') { loadDisc(); return; }
+    if (act === 'search') { doSearch(); return; }
+    if (act === 'hist') { S.q = v; S.tab = 'search'; doSearch(); return; }
+    if (act === 'more') { loadMore(); return; }
+    if (act === 'open') { openRepo(v); return; }
+    if (act === 'watch-add') { addWatch(v); return; }
+    if (act === 'watch-del') { delWatch(v); return; }
+    if (act === 'check') { toast('检查中…'); checkOne(v, false); return; }
+    if (act === 'check-all') { checkAll(false); return; }
+    if (act === 'detail-close') { closeDetail(); return; }
+    if (act === 'detail-more') {
+      if (S.detail) { Native && Native.openUrl ? Native.openUrl('https://github.com/' + S.detail) : window.open('https://github.com/' + S.detail); }
+      return;
+    }
+    if (act === 'open-ext') {
+      if (Native && Native.openUrl) Native.openUrl(v); else window.open(v);
+      return;
+    }
+    if (act === 'open-ext-fixed') {
+      var u = 'https://github.com/' + S.detail;
+      if (Native && Native.openUrl) Native.openUrl(u); else window.open(u);
+      return;
+    }
+    if (act === 'dl') {
+      downloadAsset(el.getAttribute('data-u'), el.getAttribute('data-n'), el.getAttribute('data-apk') === '1');
+      return;
+    }
+    if (act === 'rel-toggle') { S.releasesAll = !S.releasesAll; renderSheet(); return; }
+    if (act === 'load-readme') {
+      if (!S.detail) return;
+      var box = $('readmeBox');
+      if (box) box.innerHTML = '加载中…';
+      A.getReadme(cfg, S.detail).then(function (txt) {
+        S.readme = txt || '（该项目没有 README 或读取失败）';
+        renderSheet();
+      });
+      return;
+    }
+    if (act === 'notes-more') {
+      var n = $('relNotes');
+      if (n) n.className = n.className.indexOf('more') >= 0 ? 'md notes' : 'md notes more';
+      return;
+    }
+    if (act === 'bind-app') { openAppPicker(v); return; }
+    if (act === 'pick-app') {
+      var w = findWatch(S.pickerFull);
+      if (w) {
+        w.pkg = v;
+        w.appName = el.getAttribute('data-n');
+        w.localVer = el.getAttribute('data-ver');
+        saveWatch();
+        toast('已绑定：' + w.appName + ' v' + w.localVer);
+      }
+      closePicker();
+      render();
+      if ($('sheet').className === 'open') renderSheet();
+      return;
+    }
+    if (act === 'mirror-test') { runTest(); return; }
+    if (act === 'mirror-toggle') {
+      var k = el.getAttribute('data-k'), i = parseInt(el.getAttribute('data-i'), 10);
+      cfg[k][i].on = cfg[k][i].on === false;
+      A.cfg.save(cfg);
+      render();
+      return;
+    }
+    if (act === 'mirror-del') {
+      var k2 = el.getAttribute('data-k'), i2 = parseInt(el.getAttribute('data-i'), 10);
+      cfg[k2].splice(i2, 1);
+      A.cfg.save(cfg);
+      render();
+      return;
+    }
+    if (act === 'mirror-pick') {
+      cfg.dlPick = (cfg.dlPick === v) ? '' : v;
+      A.cfg.save(cfg);
+      toast(cfg.dlPick ? ('固定线路：' + hostOf(v)) : '已改为自动选择最快线路');
+      render();
+      return;
+    }
+    if (act === 'add-mirror') {
+      var kind = el.getAttribute('data-k');
+      var input = $(kind === 'api' ? 'addApi' : 'addDl');
+      var url = input ? String(input.value || '').trim() : '';
+      if (!url) { toast('先填地址'); return; }
+      if (!/^https?:\/\//i.test(url)) { toast('地址要以 https:// 开头'); return; }
+      cfg[kind].push({ url: url, on: true, ms: 0, spd: 0 });
+      A.cfg.save(cfg);
+      toast('已添加，点测速验证可用性');
+      render();
+      return;
+    }
+    if (act === 'toggle') {
+      var key = el.getAttribute('data-k');
+      cfg[key] = !cfg[key];
+      A.cfg.save(cfg);
+      if (key === 'officialOnly') { /* 立即按新规则重算 */ }
+      render();
+      return;
+    }
+    if (act === 'interval') {
+      cfg.interval = parseInt(v, 10) || 0;
+      A.cfg.save(cfg);
+      applyAlarm();
+      toast(cfg.interval ? ('每 ' + cfg.interval + ' 小时后台检查一次') : '已关闭后台检查');
+      render();
+      return;
+    }
+    if (act === 'token-save') {
+      var t = $('token');
+      var tv = t ? String(t.value || '').trim() : '';
+      if (!tv) { toast('先粘贴 Token'); return; }
+      finishLogin(tv);
+      return;
+    }
+    if (act === 'token-help') {
+      var tu = 'https://github.com/settings/tokens/new?scopes=read:user&description=GHRadar';
+      if (Native && Native.openUrl) Native.openUrl(tu); else window.open(tu);
+      toast('勾选 read:user 后生成，把 Token 粘回来即可');
+      return;
+    }
+    if (act === 'device-create') {
+      var cu = 'https://github.com/settings/applications/new';
+      if (Native && Native.openUrl) Native.openUrl(cu); else window.open(cu);
+      return;
+    }
+    if (act === 'device-login') { startDeviceLogin(); return; }
+    if (act === 'device-start') {
+      var ci = $('clientId');
+      var cid = ci ? String(ci.value || '').trim() : '';
+      if (!cid) { toast('先填 Client ID'); return; }
+      cfg.clientId = cid;
+      A.cfg.save(cfg);
+      $('pickerList').innerHTML = '<div class="empty" style="margin:24px">正在申请设备码…</div>';
+      A.deviceStart(cid).then(function (d) {
+        S.dev = d;
+        S.devErr = '';
+        renderDevice();
+        pollDevice(d.interval || 5);
+      }).catch(function (e) {
+        S.dev = null;
+        S.devErr = '申请失败：' + (e.message || '网络不可用');
+        renderDevice();
+      });
+      return;
+    }
+    if (act === 'device-open') {
+      if (!S.dev) return;
+      var ok = copyText(S.dev.user_code);
+      var vurl = S.dev.verification_uri || 'https://github.com/login/device';
+      if (Native && Native.openUrl) Native.openUrl(vurl); else window.open(vurl);
+      toast(ok ? '代码已复制，粘贴到 GitHub 页面即可' : '代码：' + S.dev.user_code);
+      return;
+    }
+    if (act === 'device-cancel') {
+      clearTimeout(S.devTimer);
+      S.dev = null;
+      S.devErr = '';
+      closePicker();
+      return;
+    }
+    if (act === 'logout') { logout(); return; }
+    if (act === 'rate-refresh') { toast('正在查询额度…'); refreshRate(); return; }
+    if (act === 'clear-cache') { A.clearCache(); toast('接口缓存已清空'); return; }
+    if (act === 'clear-watch') {
+      if (!watch.length) { toast('本来就是空的'); return; }
+      watch = [];
+      saveWatch();
+      render();
+      toast('监控列表已清空');
+      return;
+    }
+    if (act === 'topic') { S.q = 'topic:' + v; S.tab = 'search'; doSearch(); return; }
+    if (act === 'picker-close') { closePicker(); return; }
+  }
+
+  /* ---------------- 启动 ---------------- */
+  function mergeBg() {
+    if (!Native || !Native.loadBg) return;
+    var bg = {};
+    try { bg = JSON.parse(Native.loadBg() || '{}'); } catch (e) { return; }
+    var keys = Object.keys(bg);
+    var hit = false;
+    for (var i = 0; i < keys.length; i++) {
+      var w = findWatch(keys[i]);
+      if (w && bg[keys[i]] && bg[keys[i]] !== w.latest && bg[keys[i]] !== w.tag) {
+        w.latest = bg[keys[i]];
+        w.hasUpdate = true;
+        w.checkAt = Date.now();
+        hit = true;
+      }
+    }
+    if (hit) saveWatch();
+    if (keys.length) { try { Native.clearBg(); } catch (e) {} }
+  }
+
+  function boot() {
+    mergeBg();
+    applyAlarm();
+    render();
+    refreshStatus();
+
+    if (cfg.token && !cfg.user) {
+      A.verifyToken(cfg.token, cfg).then(function (r) {
+        if (r.ok && r.user) {
+          cfg.user = r.user;
+          A.cfg.save(cfg);
+          render();
+          refreshRate();
+        }
+      });
+    } else if (cfg.token && cfg.user) {
+      setTimeout(refreshRate, 1500);
+    }
+
+    var tested = A.readJSON('gh_tested_at', 0);
+    if (!tested || Date.now() - tested > 12 * 3600 * 1000) {
+      setTimeout(function () {
+        A.testAll(cfg).then(function () {
+          cfg = A.cfg.load();
+          A.writeJSON('gh_tested_at', Date.now());
+          refreshStatus();
+          if (S.tab === 'settings') render();
+        }).catch(function () {});
+      }, 800);
+    }
+
+    var lastAll = A.readJSON('gh_last_all', 0);
+    if (watch.length && cfg.interval > 0 && (!lastAll || Date.now() - lastAll > cfg.interval * 3600 * 1000)) {
+      setTimeout(function () {
+        checkAll(true);
+        A.writeJSON('gh_last_all', Date.now());
+      }, 2600);
+    }
+  }
+
+  window.__ghBack = function () {
+    if ($('picker').className === 'open') { closePicker(); return true; }
+    if ($('sheet').className === 'open') { closeDetail(); return true; }
+    return false;
+  };
+
+  document.addEventListener('click', function (e) {
+    var el = e.target;
+    while (el && el !== document.body && !(el.getAttribute && el.getAttribute('data-act'))) {
+      el = el.parentNode;
+    }
+    if (!el || el === document.body) return;
+    var act = el.getAttribute('data-act');
+    if (act === 'noop') return;
+    e.preventDefault();
+    handle(act, el);
+  }, false);
+
+  document.addEventListener('input', function (e) {
+    if (e.target && e.target.id === 'q') S.q = e.target.value;
+  }, false);
+
+  document.addEventListener('keydown', function (e) {
+    if (e.keyCode === 13 && e.target && e.target.id === 'q') {
+      e.preventDefault();
+      doSearch();
+      e.target.blur();
+    }
+  }, false);
+
+  boot();
+})();

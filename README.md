@@ -1,0 +1,99 @@
+# gh-radar · GitHub 项目监控与镜像加速下载
+
+一个不含 Google 服务的轻量 Android 客户端：输入软件名或 GitHub 项目地址，就能盯住该项目的 **Release 新版本**，并借国内镜像站自动加速下载 APK。
+
+> 说明：本项目是第三方工具，与 GitHub 官方无任何关联。仓库名与包名均不含 GitHub 商标，仅作技术描述使用。
+
+## 功能
+
+- **两种检索方式**：直接输入关键词搜项目（GitHub 搜索接口）；或粘贴项目地址，兼容 `https://github.com/owner/repo`、`https://github.com/owner/repo/releases/latest`、`owner/repo`、带镜像前缀（如 `gh-proxy.com/https://github.com/a/b`）等写法。
+- **Release 查新**：自动取最新正式版，`v13.6.0 > v13.5.4`、`2.0.0-beta < 2.0.0` 这类版本号比较与预发布识别都已处理。
+- **APK 资产智能挑选**：从 Release 附件里按文件名与本机 CPU 架构（arm64-v8a / armeabi-v7a / x86_64 / universal / debug）选最合适的包，避免下错架构。
+- **内置镜像加速器**：API 镜像与下载镜像各一组，启动时自动测速择优，也可手动指定或自定义前缀。
+- **断点式下载体验**：系统 DownloadManager 下载，进度条实时刷新，下载完成后直接拉起安装器。
+- **自动巡检**：后台定时任务（AlarmManager，开机自恢复）检查已监控项目是否发新版本，命中就发系统通知。
+- **本机版本核对**：绑定手机上已安装的同名应用后，直接读包名与版本号，显示「本机 vX → 最新 vY」。
+- **GitHub 登录**：两种方式任选 —— 粘贴 Personal Access Token（可把 60 次/小时的额度提到 5000）；或 OAuth 设备码登录（自建 OAuth App，勾选 Enable Device Flow）。
+- **其他**：发现页三榜（热门 / 最近更新 / 新项目）、Release Notes 的 Markdown 渲染（标题、列表、代码块、引用、链接）、README 内嵌查看、只看正式版开关、搜索历史。
+
+## 安装
+
+从 [Releases](../../releases) 下载最新的 `GitHubRadar-*.apk` 安装即可，minSdk 21（Android 5.0）以上，targetSdk 34。
+
+首次使用建议：
+
+1. 打开「设置 → 镜像」，点「测速」，让程序挑一个当前网络最快的 API 镜像与下载镜像。
+2. 匿名访问 GitHub API 只有 60 次/小时，搜索和巡检多的话，在「设置 → 账号」里登录（Token 或设备码）后额度为 5000 次/小时。
+3. 想接收更新提醒，需要允许通知权限，并关闭系统对它的省电限制（后台巡检依赖精确闹钟）。
+
+## 从源码构建
+
+不依赖 Gradle，`build.sh` 直接调用 Android SDK 命令行工具（aapt2 / d8 / zipalign / apksigner）。
+
+环境要求：Android SDK（build-tools 34.0.0 + platforms/android-34）、JDK 11+、python3、zip。
+
+```bash
+export ANDROID_HOME=/path/to/android-sdk
+export JAVA_HOME=/path/to/jdk
+./build.sh          # 产出 GitHubRadar.apk
+```
+
+- 首次构建若没有 `~/.android/debug.keystore`，脚本会自动生成一个调试签名。**发布给别人安装请换成自己的 release 签名**（`KEYSTORE` / `KS_PASS` / `KS_ALIAS` 环境变量可覆盖）。
+- 想改应用名，编辑 `res/values/strings.xml`；想改包名，编辑 `AndroidManifest.xml` 的 `package` 与 `src/` 下的目录名。
+
+## 目录结构
+
+```
+AndroidManifest.xml          清单：权限、WebView 主 Activity、后台巡检 Receiver
+build.sh                     一键打包脚本
+src/com/jy/ghwatch/
+  MainActivity.java          WebView 壳 + 注入给前端的 JS 桥（HTTP、下载、安装、包信息、通知、配置持久化）
+  Net.java                   GET / POST 网络层
+  CheckReceiver.java         后台巡检 + 系统通知
+assets/                      前端（全部离线内置，不走远程页面）
+  index.html / style.css     四个标签页：发现、搜索、监控、设置
+  api.js                     GitHub API、镜像测速、下载、登录
+  app.js                     路由、渲染、状态
+res/                         图标与字符串
+```
+
+前端与原生通过 `window.GHB.*` 通信，接口清单见 `MainActivity.java` 里的 `@JavascriptInterface` 方法。
+
+## 默认镜像
+
+| 用途 | 列表 |
+| --- | --- |
+| API | `api.github.com`（直连）、`api.kkgithub.com`、`api.gitmirror.com` |
+| 下载 / raw | 直连、`gh-proxy.com`、`ghfast.top`、`ghproxy.net`、`gh.llkk.cc`、`github.moeyy.xyz` |
+
+公共镜像的可用性波动很大，随时可能在设置里换成自己的反代。程序会记录每个镜像的响应耗时与下载速率，测速结果只影响本机选择，不上传任何数据。
+
+## GitHub 登录怎么配
+
+**方式一：Token**
+
+1. 打开 https://github.com/settings/tokens 新建一个 token，勾选 `read:user` 即可。
+2. 在「设置 → 账号」粘贴，程序会调 `/user` 校验并显示额度。
+
+**方式二：OAuth 设备码**
+
+1. 打开 https://github.com/settings/applications/new 新建 OAuth App，随意填主页地址。
+2. **务必勾选 `Enable Device Flow`**，把 `Client ID` 抄进 App 设置页。
+3. App 里点「设备码登录」→ 复制 8 位代码 → 打开 https://github.com/login/device 粘贴授权。
+4. App 轮询换取 token；`authorization_pending` / `slow_down` / `expired_token` / `access_denied` 都有对应提示。若返回 404 `{"error":"Not Found"}`，说明 Client ID 不对或没开设备码流程。
+
+token 只保存在本机 SharedPreferences，仅用于调 `api.github.com`，不经过任何第三方服务器。
+
+## 隐私
+
+- 没有账号体系、没有服务端、没有埋点。
+- 需要 `QUERY_ALL_PACKAGES` 是为了「绑定本机应用、读版本号」这一功能；不需要可以在清单里删掉，删除后该功能失效。
+- 监控列表、历史、配置全部存本地。
+
+## 免责声明
+
+本项目仅做版本信息聚合与镜像加速，所有软件版权归其各自作者，下载后请遵守对应项目的许可证。请勿用于分发未授权内容。
+
+## 许可证
+
+[MIT](LICENSE)
