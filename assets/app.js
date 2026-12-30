@@ -106,6 +106,60 @@
     return out;
   }
 
+  /* ---------------- 版本 / 附件识别 ---------------- */
+  function hashStr(s) {
+    var h = 5381;
+    s = String(s || '');
+    for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36);
+  }
+
+  /* 安装包判定：后缀 + content_type 双保险，兼容 .apk / .apks / .xapk */
+  function apkLike(a) {
+    if (!a) return false;
+    if (/\.(apk|apks|xapk)$/i.test(String(a.name || ''))) return true;
+    return String(a.content_type || '').toLowerCase().indexOf('android.package') >= 0;
+  }
+
+  function apkAssets(rel) {
+    var out = [], as = (rel && rel.assets) || [];
+    for (var i = 0; i < as.length; i++) if (apkLike(as[i])) out.push(as[i]);
+    return out;
+  }
+
+  /* 按语义化版本挑最新；includePre=false 只算正式版 */
+  function latestOf(rels, includePre) {
+    var best = null;
+    for (var i = 0; i < (rels || []).length; i++) {
+      var r = rels[i];
+      if (!r || r.draft || !r.tag_name) continue;
+      if (!includePre && r.prerelease) continue;
+      if (!best || A.isNewer(r.tag_name, best.tag_name)) best = r;
+    }
+    return best;
+  }
+
+  /* 最新“带安装包”的版本，供最新版没附包时回退 */
+  function newestWithApk(rels) {
+    var best = null;
+    for (var i = 0; i < (rels || []).length; i++) {
+      var r = rels[i];
+      if (!r || r.draft || !r.tag_name) continue;
+      if (!apkAssets(r).length) continue;
+      if (!best || A.isNewer(r.tag_name, best.tag_name)) best = r;
+    }
+    return best;
+  }
+
+  /* 版本内容指纹：标签 + 附件名单与大小 + 说明正文，用来发现“同一版本被改过” */
+  function assetSig(rel) {
+    if (!rel) return '';
+    var as = rel.assets || [], parts = [];
+    for (var i = 0; i < as.length; i++) parts.push(as[i].name + ':' + as[i].size);
+    parts.sort();
+    return hashStr(rel.tag_name + '|' + parts.join(',') + '|' + String(rel.body || ''));
+  }
+
   function skeleton(n) {
     var s = '';
     for (var i = 0; i < n; i++) {
@@ -258,7 +312,8 @@
     for (var k = 0; k < watch.length; k++) {
       var w = watch[k];
       var statusPill = '';
-      if (w.hasUpdate) statusPill = '<span class="pill green">新版本 ' + h(w.latest) + '</span>';
+      if (w.hasUpdate && w.soft) statusPill = '<span class="pill" style="color:#d29922;border-color:#5a4310">内容更新</span>';
+      else if (w.hasUpdate) statusPill = '<span class="pill green">新版本 ' + h(w.latest) + '</span>';
       else if (w.status === 'none') statusPill = '<span class="pill gray">无 Release</span>';
       else if (w.status === 'pre') statusPill = '<span class="pill" style="color:#d29922;border-color:#5a4310">仅预发布</span>';
       else if (w.status === 'err') statusPill = '<span class="pill red">检查失败</span>';
@@ -280,7 +335,10 @@
         '<div style="flex:1;min-width:0">' +
         '<div class="name">' + h(w.name) + '<span class="owner">/' + h(w.full.split('/')[0]) + '</span></div>' +
         '<div class="tagline">' + statusPill +
-        (w.pkg ? '<span class="pill blue">' + h(w.pkg) + '</span>' : '') + '</div>' + pair +
+        (w.pkg ? '<span class="pill blue">' + h(w.pkg) + '</span>' : '') +
+        (w.apkTag && w.latest && w.apkTag !== w.latest ? '<span class="pill gray">含包 ' + h(w.apkTag) + '</span>' : '') +
+        (w.latest && !w.apkTag ? '<span class="pill red">无安装包</span>' : '') + '</div>' + pair +
+        (w.soft ? '<div class="meta"><span style="color:#d29922">' + h(w.soft) + '</span></div>' : '') +
         '<div class="meta"><span>检查 ' + (w.checkAt ? A.ago(new Date(w.checkAt).toISOString()) : '未检查') + '</span>' +
         '<span class="star">★ ' + A.fmtNum(w.stars) + '</span></div>' +
         '</div></div>' +
@@ -379,7 +437,7 @@
       '<button class="btn sm danger" data-act="clear-watch">清空</button></div>' +
       '</div>';
 
-    html += '<div class="foot">仓库雷达 1.2<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
+    html += '<div class="foot">仓库雷达 1.3<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
     return html;
   }
 
@@ -477,20 +535,22 @@
   }
 
   function bestAsset(assets) {
-    var apks = [], i;
-    for (i = 0; i < assets.length; i++) if (/\.apk$/i.test(assets[i].name)) apks.push(assets[i]);
-    if (apks.length) {
-      var abi = (DEVICE_ABI || '').toLowerCase();
-      if (abi) {
-        for (i = 0; i < apks.length; i++) {
-          var n0 = apks[i].name.toLowerCase();
-          if (n0.indexOf(abi) >= 0 && n0.indexOf('debug') < 0) return { a: apks[i], apk: true };
-        }
+    var apks = [], i, abi = (DEVICE_ABI || '').toLowerCase();
+    for (i = 0; i < assets.length; i++) if (apkLike(assets[i])) apks.push(assets[i]);
+    var keys = [];
+    if (abi.indexOf('arm64') >= 0 || abi.indexOf('aarch64') >= 0) keys = ['arm64', 'aarch64'];
+    else if (abi.indexOf('armeabi') >= 0 || abi.indexOf('armv7') >= 0) keys = ['armeabi', 'armv7', 'arm32'];
+    else if (abi.indexOf('x86_64') >= 0) keys = ['x86_64', 'x64'];
+    else if (abi.indexOf('x86') >= 0) keys = ['x86'];
+    for (var k = 0; k < keys.length; k++) {
+      for (i = 0; i < apks.length; i++) {
+        var n0 = apks[i].name.toLowerCase();
+        if (n0.indexOf(keys[k]) >= 0 && !/debug|dev|test/i.test(n0)) return { a: apks[i], apk: true };
       }
-      for (i = 0; i < apks.length; i++) if (/universal/i.test(apks[i].name)) return { a: apks[i], apk: true };
-      for (i = 0; i < apks.length; i++) if (!/debug|dev|test/i.test(apks[i].name)) return { a: apks[i], apk: true };
-      return { a: apks[0], apk: true };
     }
+    for (i = 0; i < apks.length; i++) if (/universal|noarch|all-abi/i.test(apks[i].name)) return { a: apks[i], apk: true };
+    for (i = 0; i < apks.length; i++) if (!/debug|dev|test/i.test(apks[i].name)) return { a: apks[i], apk: true };
+    if (apks.length) return { a: apks[0], apk: true };
     for (i = 0; i < assets.length; i++) if (/\.(zip|apks|aab)$/i.test(assets[i].name)) return { a: assets[i], apk: false };
     return assets.length ? { a: assets[0], apk: false } : null;
   }
@@ -609,6 +669,18 @@
         '<div class="d">Go 项目/库类仓库常见这种情况，可看 README 的安装方式</div></div>';
     } else {
       html += releaseBlock(latest, true);
+      if (!apkAssets(latest).length) {
+        var ar = newestWithApk(rels);
+        var ab = ar ? bestAsset(ar.assets || []) : null;
+        if (ar && ab && ab.apk) {
+          html += '<div class="rel"><div class="d">最新版 ' + h(latest.tag_name) + ' 没有附安装包，下面是最近一个带安装包的版本</div>' +
+            '<div style="margin:7px 0 2px"><button class="btn primary" style="width:100%;padding:10px" data-act="dl"' +
+            ' data-u="' + h(ab.a.browser_download_url) + '" data-n="' + h(ab.a.name) + '" data-apk="1">' +
+            '⬇ 下载并安装 ' + h(ar.tag_name) + ' · ' + A.fmtSize(ab.a.size) + '</button></div></div>';
+        } else {
+          html += '<div class="rel"><div class="d">该版本没有附安装包，也没有找到更早的安装包，可点上方 GitHub 页面看项目说明</div></div>';
+        }
+      }
     }
 
     if (rels.length > 1) {
@@ -742,27 +814,64 @@
   function checkOne(full, silent) {
     var it = findWatch(full);
     if (!it) return Promise.resolve();
-    return A.getReleases(cfg, full, 5).then(function (rels) {
-      var rawList = rels || [];
-      var list = official(rawList);
-      var latest = list.length ? list[0] : null;
+    return A.getReleases(cfg, full, 30).then(function (rels) {
+      var raw = rels || [];
+      var stable = latestOf(raw, false);
+      var pre = latestOf(raw, true);
+      var target = cfg.officialOnly ? stable : pre;
+      var apkRel = newestWithApk(raw);
+      var bset = apkRel ? bestAsset(apkRel.assets || []) : null;
+
       it.checkAt = Date.now();
-      if (!latest) {
-        it.status = rawList.length ? 'pre' : 'none';
+      it.apkTag = (apkRel && bset && bset.apk) ? apkRel.tag_name : '';
+      it.apkName = (bset && bset.apk) ? bset.a.name : '';
+      it.preTag = pre ? pre.tag_name : '';
+
+      var hard = false, soft = '';
+      if (!target) {
+        it.status = pre ? 'pre' : 'none';
         it.hasUpdate = false;
+        it.soft = '';
+        it.latest = '';
       } else {
+        var tag = target.tag_name;
+        var sig = assetSig(target);
+        var prevLatest = it.latest || '';
+        hard = !!(it.tag && A.isNewer(tag, it.tag));
+        if (!hard && it.sig && sig !== it.sig) soft = '同版本内容有更新（安装包或说明被改动）';
         it.status = 'ok';
-        it.latest = latest.tag_name;
-        it.notes = String(latest.body || '').slice(0, 4000);
-        it.assets = latest.assets || [];
-        it.hasUpdate = latest.tag_name !== it.tag;
+        it.latest = tag;
+        it.isPre = target.prerelease ? 1 : 0;
+        it.notes = String(target.body || '').slice(0, 4000);
+        it.assets = target.assets || [];
+        it.hasUpdate = hard || !!soft;
+        it.soft = soft;
+        it.sig = sig;
+        if (!prevLatest) it.latest = tag;
       }
       saveWatch();
+
       if (it.hasUpdate && cfg.notify && Native && Native.notifyUpdate) {
-        try { Native.notifyUpdate(it.full + ' 有新版本', it.tag + ' → ' + it.latest); } catch (e) {}
+        try {
+          if (hard) {
+            var extra = '';
+            if (!it.apkTag || it.apkTag !== it.latest) {
+              extra = it.apkTag ? '（该版本未附安装包，最新含包 ' + it.apkTag + '）' : '（该版本未附安装包）';
+            }
+            Native.notifyUpdate(it.full + ' 有新版本', (it.tag ? it.tag + ' → ' : '') + it.latest + extra);
+          } else {
+            Native.notifyUpdate(it.full + ' 内容有更新', it.latest + ' · ' + it.soft);
+          }
+        } catch (e) {}
       }
+
       if (!silent) {
-        toast(it.hasUpdate ? ('发现新版本 ' + it.latest) : (it.status === 'none' ? '暂无 Release' : (it.status === 'pre' ? '只有预发布版本' : '已是最新')));
+        var msg;
+        if (it.hasUpdate) msg = hard ? ('发现新版本 ' + it.latest) : ('内容有更新：' + it.soft);
+        else if (it.status === 'none') msg = '暂无 Release';
+        else if (it.status === 'pre') msg = '只有预发布版本 ' + (it.preTag || '');
+        else msg = '已是最新 ' + it.latest + (it.apkTag && it.apkTag !== it.latest ? '（安装包 ' + it.apkTag + '）' : '');
+        toast(msg);
         render();
         if ($('sheet').className === 'open') renderSheet();
       }
