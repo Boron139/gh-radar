@@ -22,7 +22,13 @@
 
 ## 安装
 
-从 [Releases](../../releases) 下载最新的 `gh-radar-v*.apk` 安装即可，minSdk 21（Android 5.0）以上，targetSdk 34。
+最新版本：[Releases → latest](../../releases/latest)，下载 `gh-radar-vX.Y.apk` 安装即可。minSdk 21（Android 5.0）以上，targetSdk 34。
+
+校验安装包（Release 里附带 `SHA256SUMS.txt`）：
+
+```bash
+sha256sum -c SHA256SUMS.txt     # macOS: shasum -a 256 -c SHA256SUMS.txt
+```
 
 首次使用建议：
 
@@ -100,6 +106,14 @@ token 只保存在本机 SharedPreferences，仅用于调 `api.github.com`，不
 ## 免责声明
 
 本项目仅做版本信息聚合与镜像加速，所有软件版权归其各自作者，下载后请遵守对应项目的许可证。请勿用于分发未授权内容。
+
+## 发布约定
+
+- **二进制不进 git**：`*.apk`、`*.idsig`、`build/`、签名文件都在 `.gitignore` 里，安装包只挂在 GitHub Release 附件，仓库只存可复现的源码。
+- **版本号**：语义化版本 `vX.Y`，`AndroidManifest.xml` 的 `versionCode` 每次发版加一、`versionName` 跟随 tag；tag 打在发布提交上。
+- **每次 Release 必须带**：安装包 `gh-radar-vX.Y.apk`、校验文件 `SHA256SUMS.txt`、对应的更新说明（同步写进 `CHANGELOG.md`）。
+- **签名**：目前是调试签名（`androiddebugkey`）。正式对外分发应换成自己的 release keystore 重新构建，并在 Release 说明里注明证书指纹，避免与旧包签名不一致导致覆盖安装失败。
+- **命名**：产品名不使用 GitHub 商标，仓库名 `gh-radar`、应用名「仓库雷达」。
 
 ## 许可证
 
