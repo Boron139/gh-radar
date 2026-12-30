@@ -655,7 +655,7 @@
       '<button class="btn sm" data-act="backup-import">选择文件</button></div>' +
       '<div class="set-item"><div class="lab"><b>分享备份</b><span>直接发到微信 / 文件传输助手 / 自己邮箱</span></div>' +
       '<button class="btn sm ghost" data-act="backup-share">分享</button></div>' +
-      (S.bakPath ? '<div class="hint" style="margin-top:6px">最近导出：' + h(S.bakPath.split('\n').join('<br>')) + '</div>' : '') +
+      (S.bakPath ? '<div class="hint" style="margin-top:6px">最近导出：' + h(S.bakPath).split('\n').join('<br>') + '</div>' : '') +
       '<div class="hint" style="margin-top:6px">备份含明文 Token，别发到公开的地方；导入会覆盖当前设置与监控列表。</div>' +
       '</div>';
 
