@@ -14,6 +14,9 @@
       if (!res.code) { p.reject(new Error(res.err || '网络不可达')); return; }
       p.resolve(res);
     },
+    onBackup: function (text, err) {
+      try { if (global.__onBackupEvent) global.__onBackupEvent(text, err); } catch (e) {}
+    },
     onDl: function (ev) {
       try { if (global.__onDlEvent) global.__onDlEvent(ev); } catch (e) {}
     }
@@ -178,6 +181,10 @@
     officialOnly: true,
     dlMode: 'builtin',     // builtin=应用内多线程下载（默认）；system=系统 DownloadManager
     threads: 8,            // 内置下载的并发线程数
+    maxTasks: 1,           // 同时进行的下载任务数（其余排队）
+    wifiOnly: false,       // 仅 Wi-Fi 下载
+    autoInstall: true,     // 下载完自动拉起安装器
+    repoFull: 'Boron139/gh-radar',  // 本 App 自己的仓库，用于手动检查更新
     dlPick: '',            // 手动指定的下载线路，空=自动选最快
     api: [
       { url: 'https://api.github.com', on: true, ms: 0 },
@@ -197,13 +204,30 @@
   function loadCfg() {
     var cfg = readJSON('gh_cfg', null);
     if (!cfg || !cfg.api) cfg = JSON.parse(JSON.stringify(DEFAULT_CFG));
+    return normalizeCfg(cfg);
+  }
+
+  /** 兼容旧版本字段，把缺的默认值补齐 */
+  function normalizeCfg(cfg) {
     // 兼容旧版本字段
     if (!cfg.dl || !cfg.dl.length) cfg.dl = JSON.parse(JSON.stringify(DEFAULT_CFG.dl));
     if (typeof cfg.interval !== 'number') cfg.interval = 6;
     if (typeof cfg.dlPick !== 'string') cfg.dlPick = '';
     if (cfg.dlMode !== 'system') cfg.dlMode = 'builtin';
     if (typeof cfg.threads !== 'number' || cfg.threads < 1) cfg.threads = 8;
+    if (typeof cfg.maxTasks !== 'number') cfg.maxTasks = 1;
+    if (typeof cfg.wifiOnly !== 'boolean') cfg.wifiOnly = false;
+    if (typeof cfg.autoInstall !== 'boolean') cfg.autoInstall = true;
+    if (!cfg.repoFull) cfg.repoFull = 'Boron139/gh-radar';
     return cfg;
+  }
+
+  function mergeCfg(raw) {
+    var base = JSON.parse(JSON.stringify(DEFAULT_CFG));
+    if (raw && typeof raw === 'object') {
+      for (var k in raw) if (Object.prototype.hasOwnProperty.call(raw, k)) base[k] = raw[k];
+    }
+    return normalizeCfg(base);
   }
 
   function saveCfg(cfg) {
@@ -526,6 +550,7 @@
     pickDl: pickDl,
     dlUrl: dlUrl,
     parseRepoInput: parseRepoInput,
+    mergeCfg: mergeCfg,
     fmtNum: fmtNum,
     fmtSize: fmtSize,
     ago: ago,

@@ -11,6 +11,14 @@
 
   var S = {
     tab: 'discover',
+    dltasks: [],
+    dlDir: '',
+    appVer: '',
+    selfRel: null,
+    selfMsg: '',
+    selfName: '',
+    selfUrl: '',
+    bakPath: '',
     disc: 'trend',
     discData: {},
     discErr: {},
@@ -72,6 +80,14 @@
     var b = $('tabBadge');
     if (n > 0) { b.textContent = n > 99 ? '99+' : n; b.className = 'badge show'; }
     else b.className = 'badge';
+
+    var run = 0, list = S.dltasks || [];
+    for (var k = 0; k < list.length; k++) if (list[k].state === 'run') run++;
+    var db = $('dlBadge');
+    if (db) {
+      if (run > 0) { db.textContent = run; db.className = 'badge show'; }
+      else db.className = 'badge';
+    }
   }
 
   function saveWatch() {
@@ -352,6 +368,191 @@
     return html;
   }
 
+
+  /* ---------------- 下载中心 ---------------- */
+  var dlTimer = null;
+
+  function loadDlTasks() {
+    if (!Native || !Native.dlTasks) { S.dltasks = []; return; }
+    try { S.dltasks = JSON.parse(Native.dlTasks() || '[]'); } catch (e) { S.dltasks = []; }
+  }
+
+  function dlStatePill(t) {
+    if (t.state === 'run') return '<span class="pill green">下载中</span>';
+    if (t.state === 'queue') return '<span class="pill">排队中</span>';
+    if (t.state === 'pause') return '<span class="pill" style="color:#d29922;border-color:#5a4310">已暂停</span>';
+    if (t.state === 'done') return '<span class="pill blue">已完成</span>';
+    if (t.state === 'err') return '<span class="pill red">失败</span>';
+    return '<span class="pill gray">未知</span>';
+  }
+
+  function dlRowsHtml() {
+    var list = S.dltasks || [], html = '';
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i];
+      var pct = t.total > 0 ? Math.min(100, Math.round(t.done / t.total * 100)) : 0;
+      var shown = t.state === 'done' ? (t.size || t.total) : t.done;
+      html += '<div class="dlcard" data-id="' + h(t.id) + '">' +
+        '<div class="row1"><div class="nm">' + h(t.name) + '</div>' + dlStatePill(t) + '</div>' +
+        '<div class="bar"><i style="width:' + pct + '%"></i></div>' +
+        '<div class="row2"><span>' + A.fmtSize(shown) + (t.total > 0 ? ' / ' + A.fmtSize(t.total) : '') +
+        (t.state !== 'done' ? ' · ' + pct + '%' : '') + '</span>' +
+        '<span>' + (t.line ? h(hostOf(t.line)) : '直连') + (t.threads > 1 ? ' · ' + t.threads + ' 线程' : '') + '</span></div>' +
+        (t.err ? '<div class="errtxt">' + h(t.err) + '</div>' : '') +
+        '<div class="btns">' +
+        (t.state === 'run' || t.state === 'queue' ? '<button class="btn sm" data-act="dl-pause" data-v="' + h(t.id) + '">暂停</button>' : '') +
+        (t.state === 'pause' || t.state === 'err' ? '<button class="btn sm primary" data-act="dl-resume" data-v="' + h(t.id) + '">继续</button>' : '') +
+        (t.state === 'done' ? '<button class="btn sm primary" data-act="dl-open" data-v="' + h(t.id) + '">' + (t.apk ? '安装' : '打开') + '</button>' : '') +
+        (t.state !== 'done' ? '<button class="btn sm ghost" data-act="dl-line" data-v="' + h(t.id) + '">换线路</button>' : '') +
+        '<span style="flex:1"></span>' +
+        '<button class="btn sm ghost" data-act="dl-del" data-v="' + h(t.id) + '">删除</button>' +
+        '</div></div>';
+    }
+    return html || '<div class="empty"><span class="big">⬇</span>还没有下载任务<br>在项目详情页点「安装」，任务就会出现在这里</div>';
+  }
+
+  function dlSummaryHtml() {
+    var list = S.dltasks || [], run = 0, pause = 0, done = 0, err = 0;
+    for (var i = 0; i < list.length; i++) {
+      var st = list[i].state;
+      if (st === 'run') run++;
+      else if (st === 'pause' || st === 'queue') pause++;
+      else if (st === 'done') done++;
+      else if (st === 'err') err++;
+    }
+    return '<div class="card">' +
+      '<div class="set-item"><div class="lab"><b>任务概览</b><span>下载中 ' + run + ' · 等待 ' + pause + ' · 完成 ' + done + (err ? ' · 失败 ' + err : '') + '</span></div>' +
+      '<div style="display:flex;gap:6px">' +
+      '<button class="btn sm" data-act="dl-all">全部继续</button>' +
+      '<button class="btn sm ghost" data-act="dl-clear">清空已完成</button></div></div>' +
+      '<div class="set-item"><div class="lab"><b>后台保活</b><span>前台服务 + 唤醒锁，息屏、切后台也能继续下</span></div>' +
+      '<button class="btn sm ghost" data-act="dl-keep">立即保活</button></div>' +
+      '</div>';
+  }
+
+  function viewDownloads() {
+    var html = '';
+    html += '<div class="section-title">下载中心<span class="act" data-act="dl-refresh">刷新</span></div>';
+    html += '<div id="dlSummary">' + dlSummaryHtml() + '</div>';
+    html += '<div id="dlList">' + dlRowsHtml() + '</div>';
+    html += '<div class="hint" style="margin-top:10px;line-height:1.6">' +
+      '换线路会按当前选中的下载镜像重新从头下；文件存在应用专属目录，卸载一并清除。<br>' +
+      '下载目录：<span style="color:#6cb6ff" id="dlDirPath">' + h(S.dlDir || '') + '</span></div>';
+    return html;
+  }
+
+  function startDlTimer() {
+    stopDlTimer();
+    dlTimer = setInterval(function () {
+      if (S.tab !== 'downloads') { stopDlTimer(); return; }
+      var box = $('dlList');
+      if (!box) { stopDlTimer(); return; }
+      loadDlTasks();
+      box.innerHTML = dlRowsHtml();
+      var sum = $('dlSummary');
+      if (sum) sum.innerHTML = dlSummaryHtml();
+      updateBadge();
+    }, 1000);
+  }
+
+  function stopDlTimer() { if (dlTimer) { clearInterval(dlTimer); dlTimer = null; } }
+
+  /* ---------------- 备份 / 恢复 ---------------- */
+  function backupJson() {
+    var payload = {
+      app: 'gh-radar',
+      type: 'backup',
+      ver: S.appVer || '',
+      at: Date.now(),
+      cfg: cfg,
+      watch: watch
+    };
+    return JSON.stringify(payload, null, 2);
+  }
+
+  function backupExport() {
+    var body = backupJson();
+    if (Native && Native.backupExport) {
+      var where = '';
+      try { where = Native.backupExport(body) || ''; } catch (e) { where = ''; }
+      if (where) {
+        var first = where.split('\n')[0];
+        toast('已导出备份：' + first);
+        S.bakPath = where;
+        render();
+        return;
+      }
+      toast('导出失败，试试「分享备份」');
+      return;
+    }
+    toast('导出需要在 App 内操作');
+  }
+
+  function backupShare() {
+    var body = backupJson();
+    if (Native && Native.shareText) { Native.shareText(body); return; }
+    toast('分享需要在 App 内操作');
+  }
+
+  function applyBackup(text) {
+    if (!text) return;
+    var o = null;
+    try { o = JSON.parse(text); } catch (e) { toast('文件不是合法 JSON'); return; }
+    if (!o || (!o.cfg && !o.watch)) { toast('这不是仓库雷达的备份文件'); return; }
+    if (o.app && o.app !== 'gh-radar') { toast('备份来自其他应用：' + o.app); return; }
+    var n = 0;
+    cfg = A.mergeCfg(o.cfg || {});
+    A.cfg.save(cfg);
+    if (Object.prototype.toString.call(o.watch) === '[object Array]') {
+      watch = o.watch;
+      n = watch.length;
+    }
+    saveWatch();
+    applyAlarm();
+    if (Native && Native.dlSetMax) { try { Native.dlSetMax(cfg.maxTasks || 1); } catch (e) {} }
+    S.tested = null;
+    toast('已导入：监控 ' + n + ' 项 · 账号 ' + (cfg.token ? '已带' : '未带') + ' · 设置已恢复');
+    render();
+    refreshStatus();
+    if (cfg.token) setTimeout(refreshRate, 800);
+  }
+
+  window.__onBackupEvent = function (text, err) {
+    if (err) { toast('导入失败：' + err); return; }
+    applyBackup(text);
+  };
+
+  /* ---------------- 本 App 自身的更新 ---------------- */
+  function selfCheck() {
+    if (!Native) { toast('请在 App 内使用'); return; }
+    S.selfMsg = '检查中…';
+    S.selfRel = null;
+    render();
+    A.getReleases(cfg, cfg.repoFull, 10).then(function (rels) {
+      var rel = latestOf(rels || [], false);
+      if (!rel) { S.selfMsg = '仓库还没发过 Release'; render(); return; }
+      var ab = bestAsset(rel.assets || []);
+      var tag = rel.tag_name || '';
+      var newer = !S.appVer || !tag || A.isNewer(tag, 'v' + S.appVer);
+      if (!ab || !ab.apk) {
+        S.selfRel = null;
+        S.selfMsg = '最新 ' + tag + ' 没有附安装包';
+      } else if (!newer) {
+        S.selfRel = null;
+        S.selfMsg = '已是最新（当前 v' + S.appVer + '，仓库 ' + tag + '）';
+      } else {
+        S.selfRel = rel;
+        S.selfName = ab.a.name;
+        S.selfUrl = ab.a.browser_download_url;
+        S.selfMsg = '发现新版本 ' + tag;
+      }
+      render();
+    }).catch(function (e) {
+      S.selfMsg = '检查失败：' + (e.message || '');
+      render();
+    });
+  }
+
   /* ---------------- 渲染：设置 ---------------- */
   function mirrorRows(kind) {
     var list = cfg[kind], html = '';
@@ -420,6 +621,23 @@
           (on ? 'background:#14361f;border-color:#2b6b3a;color:#56d364' : '') + '">' + v + '</button>';
       }).join('') +
       '</div></div>' +
+      '<div class="set-item"><div class="lab"><b>最多同时任务</b><span>多开的会排队，一般 1 条就够</span></div>' +
+      '<div style="display:flex;gap:4px">' +
+      [1, 2, 3].map(function (v) {
+        var on = (cfg.maxTasks || 1) === v;
+        return '<button class="mini ' + (on ? 'on' : '') + '" data-act="dl-maxtasks" data-v="' + v + '" style="' +
+          (on ? 'background:#14361f;border-color:#2b6b3a;color:#56d364' : '') + '">' + v + ' 条</button>';
+      }).join('') + '</div></div>' +
+      '<div class="set-item"><div class="lab"><b>仅 Wi-Fi 下载</b><span>移动网络下不自动开下</span></div>' +
+      '<div class="switch ' + (cfg.wifiOnly ? 'on' : '') + '" data-act="toggle" data-k="wifiOnly"></div></div>' +
+      '<div class="set-item"><div class="lab"><b>下载完自动安装</b><span>关掉后到下载中心手动装</span></div>' +
+      '<div class="switch ' + (cfg.autoInstall ? 'on' : '') + '" data-act="toggle" data-k="autoInstall"></div></div>' +
+      '<div class="set-item"><div class="lab"><b>后台保活</b><span>常驻通知 + 唤醒锁，息屏不中断</span></div>' +
+      '<button class="btn sm" data-act="dl-keep">保活</button></div>' +
+      '<div class="set-item"><div class="lab"><b>电池优化白名单</b><span>国产 ROM 建议手动放行，减少被杀</span></div>' +
+      '<button class="btn sm ghost" data-act="battery-guide">去设置</button></div>' +
+      '<div class="set-item"><div class="lab"><b>下载中心</b><span>' + (((S.dltasks || []).length) || 0) + ' 个任务</span></div>' +
+      '<button class="btn sm" data-act="tab" data-v="downloads">打开</button></div>' +
       '<div class="hint" style="margin-top:6px">内置下载会分段并发拉取，支持断线重试；下载的文件存在应用专属目录，安装包可直接调起安装器。</div>' +
       '</div>';
 
@@ -427,6 +645,31 @@
     html += '<div class="card">' + mirrorRows('dl') +
       '<div class="addrow"><input id="addDl" placeholder="反代前缀，如 https://ghproxy.xxx/"><button class="btn sm" data-act="add-mirror" data-k="dl">添加</button></div>' +
       '<div class="hint" style="margin-top:6px">下载时自动走测速最快的线路，也可在上面点“选用”固定一条。</div>' +
+      '</div>';
+
+    html += '<div class="section-title">备份与恢复</div>';
+    html += '<div class="card">' +
+      '<div class="set-item"><div class="lab"><b>导出备份</b><span>设置、登录 Token、监控列表一起打包成 JSON</span></div>' +
+      '<button class="btn sm primary" data-act="backup-export">导出</button></div>' +
+      '<div class="set-item"><div class="lab"><b>导入备份</b><span>换机或重装后，选之前导出的 JSON 即可还原</span></div>' +
+      '<button class="btn sm" data-act="backup-import">选择文件</button></div>' +
+      '<div class="set-item"><div class="lab"><b>分享备份</b><span>直接发到微信 / 文件传输助手 / 自己邮箱</span></div>' +
+      '<button class="btn sm ghost" data-act="backup-share">分享</button></div>' +
+      (S.bakPath ? '<div class="hint" style="margin-top:6px">最近导出：' + h(S.bakPath.split('\n').join('<br>')) + '</div>' : '') +
+      '<div class="hint" style="margin-top:6px">备份含明文 Token，别发到公开的地方；导入会覆盖当前设置与监控列表。</div>' +
+      '</div>';
+
+    html += '<div class="section-title">软件更新</div>';
+    html += '<div class="card">' +
+      '<div class="set-item"><div class="lab"><b>当前版本</b><span>v' + h(S.appVer || '?') + ' · 仓库 ' + h(cfg.repoFull) + '</span></div>' +
+      '<button class="btn sm ghost" data-act="open-self">打开仓库</button></div>' +
+      '<div class="set-item"><div class="lab"><b>检查新版本</b><span>' + h(S.selfMsg || '从仓库的最新 Release 取安装包') + '</span></div>' +
+      '<button class="btn sm primary" data-act="self-check">检查</button></div>' +
+      (S.selfRel ? '<div class="set-item"><div class="lab"><b>最新 ' + h(S.selfRel.tag_name || '') + '</b><span>' +
+        h(A.ago(S.selfRel.published_at || '')) + ' · ' + h(S.selfName || '') + '</span></div>' +
+        '<button class="btn sm primary" data-act="dl" data-u="' + h(S.selfUrl) + '" data-n="' + h(S.selfName) + '" data-apk="1">下载</button></div>' : '') +
+      '<div class="addrow"><input id="repoInput" placeholder="仓库，如 owner/repo" value="' + h(cfg.repoFull) + '">' +
+      '<button class="btn sm" data-act="save-repo">保存</button></div>' +
       '</div>';
 
     html += '<div class="section-title">数据</div>';
@@ -448,10 +691,17 @@
       tabs[i].className = tabs[i].getAttribute('data-v') === S.tab ? 'on' : '';
     }
     var v = $('view');
+    if (S.tab !== 'downloads') stopDlTimer();
     if (S.tab === 'discover') v.innerHTML = viewDiscover();
     else if (S.tab === 'search') v.innerHTML = viewSearch();
     else if (S.tab === 'watch') v.innerHTML = viewWatch();
-    else v.innerHTML = viewSettings();
+    else if (S.tab === 'downloads') {
+      loadDlTasks();
+      v.innerHTML = viewDownloads();
+      if (Native && Native.dlDir) { try { S.dlDir = Native.dlDir(); } catch (e) {} }
+      startDlTimer();
+    }
+    else { stopDlTimer(); v.innerHTML = viewSettings(); }
     updateBadge();
     refreshStatus();
     if (S.tab === 'discover' && !S.discData[S.disc] && !S.discErr[S.disc] && !S.discLoading) loadDisc();
@@ -971,10 +1221,16 @@
     dlPaint(ev);
     if (ev.st === 'done') {
       DL.id = '';
+      if (S.tab === 'downloads') { loadDlTasks(); if ($('dlList')) $('dlList').innerHTML = dlRowsHtml(); }
       if (ev.apk) {
-        toast('下载完成，正在调起安装…');
-        dlHide(1200);
-        try { Native.dlOpen(ev.id, 'application/vnd.android.package-archive'); } catch (e) {}
+        if (cfg.autoInstall === false) {
+          toast('下载完成，去下载中心点「安装」');
+          dlHide(2000);
+        } else {
+          toast('下载完成，正在调起安装…');
+          dlHide(1200);
+          try { Native.dlOpen(ev.id, 'application/vnd.android.package-archive'); } catch (e) {}
+        }
       } else {
         toast('下载完成：' + (ev.path || ev.n || ''));
         dlHide(2000);
@@ -992,6 +1248,15 @@
     var line = (m && m.url) ? hostOf(m.url) : '直连 GitHub';
     if (!Native) { window.open(finalUrl); return; }
 
+    if (cfg.wifiOnly && Native.netType) {
+      var nt = '';
+      try { nt = Native.netType(); } catch (e) { nt = ''; }
+      if (nt && nt !== 'wifi') {
+        toast('已开启「仅 Wi-Fi 下载」，当前是' + (nt === 'mobile' ? '移动网络' : '非 Wi-Fi') + '，可在设置里关掉');
+        return;
+      }
+    }
+
     if (cfg.dlMode === 'system' && Native.download) {
       var sid = Native.download(finalUrl, name, isApk ? 'application/vnd.android.package-archive' : '', isApk ? '1' : '0');
       if (!sid || sid === '0') { toast('下载任务创建失败'); return; }
@@ -1005,7 +1270,8 @@
     DL = { id: '', name: name, apk: !!isApk, kind: 'builtin' };
     dlBarShow(name);
     toast('线路：' + line + ' · ' + th + ' 线程');
-    var id = Native.dlStart(finalUrl, name, isApk ? '1' : '0', String(th));
+    var id = Native.dlStart(finalUrl, name, isApk ? '1' : '0', String(th), url, (m && m.url) || '');
+    if (Native.dlKeepAlive) { try { Native.dlKeepAlive(); } catch (e) {} }
     if (!id || id === '0') {
       $('dlbar').className = 'dlbar';
       toast('下载任务创建失败');
@@ -1280,6 +1546,101 @@
       render();
       return;
     }
+    if (act === 'dl-refresh') { loadDlTasks(); render(); return; }
+    if (act === 'dl-pause') {
+      if (Native && Native.dlPause) Native.dlPause(v);
+      toast('已暂停，可随时继续');
+      setTimeout(function () { loadDlTasks(); render(); }, 300);
+      return;
+    }
+    if (act === 'dl-resume') {
+      if (Native && Native.dlResume) Native.dlResume(v);
+      if (Native && Native.dlKeepAlive) Native.dlKeepAlive();
+      toast('继续下载');
+      setTimeout(function () { loadDlTasks(); render(); }, 400);
+      return;
+    }
+    if (act === 'dl-all') {
+      if (Native && Native.dlResumeAll) { Native.dlResumeAll(); toast('已继续全部任务'); }
+      setTimeout(function () { loadDlTasks(); render(); }, 500);
+      return;
+    }
+    if (act === 'dl-keep') {
+      if (Native && Native.dlKeepAlive) { Native.dlKeepAlive(); toast('已开启前台保活'); }
+      else toast('该功能需要在本 App 内使用');
+      return;
+    }
+    if (act === 'dl-del') {
+      if (Native && Native.dlRemove) Native.dlRemove(v);
+      toast('已删除任务和文件');
+      setTimeout(function () { loadDlTasks(); render(); }, 300);
+      return;
+    }
+    if (act === 'dl-open') {
+      if (Native && Native.dlOpen) Native.dlOpen(v, '');
+      return;
+    }
+    if (act === 'dl-clear') {
+      if (Native && Native.dlClearDone) { Native.dlClearDone(); toast('已清空已完成的任务'); }
+      setTimeout(function () { loadDlTasks(); render(); }, 300);
+      return;
+    }
+    if (act === 'dl-line') {
+      var t = null, list = S.dltasks || [];
+      for (var k = 0; k < list.length; k++) if (list[k].id === v) t = list[k];
+      if (!t || !Native || !Native.dlRestart) { toast('找不到该任务'); return; }
+      var opts = cfg.dl.filter(function (m) { return m.on !== false && m.url; });
+      var cur = t.line || '';
+      var idx = -1;
+      for (var j = 0; j < opts.length; j++) if (opts[j].url === cur) idx = j;
+      var nxt = opts[(idx + 1) % (opts.length + 1)];
+      var prefix = (idx + 1 >= opts.length + 1) ? '' : (nxt ? nxt.url : '');
+      var src = t.src || '';
+      if (!src) { toast('这个任务没有原始地址，删除后重下吧'); return; }
+      var full = prefix ? (prefix.replace(/\/+$/, '') + '/' + src) : src;
+      Native.dlRestart(t.id, full, prefix);
+      toast('已换到：' + (prefix ? hostOf(prefix) : '直连') + '（从 0 重新下载）');
+      setTimeout(function () { loadDlTasks(); render(); }, 400);
+      return;
+    }
+    if (act === 'dl-maxtasks') {
+      cfg.maxTasks = parseInt(v, 10) || 1;
+      A.cfg.save(cfg);
+      if (Native && Native.dlSetMax) Native.dlSetMax(cfg.maxTasks);
+      render();
+      return;
+    }
+    if (act === 'battery-guide') {
+      if (Native && Native.batteryGuide) Native.batteryGuide();
+      else toast('请到系统设置里给本应用关闭电池优化');
+      return;
+    }
+    if (act === 'save-repo') {
+      var inp = $('repoInput');
+      var val = inp ? inp.value.trim() : '';
+      var p = A.parseRepoInput ? A.parseRepoInput(val) : null;
+      if (!p) { toast('格式不对，填 owner/repo'); return; }
+      cfg.repoFull = p.owner + '/' + p.repo;
+      A.cfg.save(cfg);
+      S.selfRel = null;
+      S.selfMsg = '';
+      toast('软件仓库已设为 ' + cfg.repoFull);
+      render();
+      return;
+    }
+    if (act === 'open-self') {
+      if (Native && Native.openUrl) Native.openUrl('https://github.com/' + cfg.repoFull);
+      else window.open('https://github.com/' + cfg.repoFull);
+      return;
+    }
+    if (act === 'backup-export') { backupExport(); return; }
+    if (act === 'backup-share') { backupShare(); return; }
+    if (act === 'backup-import') {
+      if (Native && Native.backupImport) Native.backupImport();
+      else toast('导入需要在 App 内操作');
+      return;
+    }
+    if (act === 'self-check') { selfCheck(); return; }
     if (act === 'rel-toggle') { S.releasesAll = !S.releasesAll; renderSheet(); return; }
     if (act === 'load-readme') {
       if (!S.detail) return;
@@ -1450,6 +1811,11 @@
   }
 
   function boot() {
+    if (Native) {
+      try { if (Native.dlSetMax) Native.dlSetMax(cfg.maxTasks || 1); } catch (e) {}
+      try { if (Native.pkgVersion) S.appVer = Native.pkgVersion('com.jy.ghwatch'); } catch (e) {}
+      try { if (Native.dlDir) S.dlDir = Native.dlDir(); } catch (e) {}
+    }
     mergeBg();
     applyAlarm();
     render();

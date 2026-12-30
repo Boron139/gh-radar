@@ -67,7 +67,7 @@ main { padding: 12px 12px 84px; min-height: calc(100vh - 56px); }
 
 .tabbar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   background: rgba(12, 17, 24, .96);
   backdrop-filter: blur(14px);
   border-top: 1px solid var(--line);
@@ -409,3 +409,16 @@ main { padding: 12px 12px 84px; min-height: calc(100vh - 56px); }
   font-family: ui-monospace, Menlo, Consolas, monospace;
   text-shadow: 0 0 18px rgba(63,185,80,.35);
 }
+
+/* ---------- 下载中心 ---------- */
+.dlcard {
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+  padding: 11px 12px; margin-bottom: 9px;
+}
+.dlcard .row1 { display: flex; align-items: center; gap: 8px; }
+.dlcard .nm { flex: 1; min-width: 0; font-size: 12.8px; color: var(--txt); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dlcard .bar { height: 4px; background: #223140; border-radius: 3px; overflow: hidden; margin: 8px 0 6px; }
+.dlcard .bar i { display: block; height: 100%; width: 0; background: var(--acc); transition: width .3s; }
+.dlcard .row2 { display: flex; justify-content: space-between; font-size: 10.8px; color: var(--muted); margin-bottom: 7px; }
+.dlcard .errtxt { font-size: 11px; color: #f0633f; margin-bottom: 7px; }
+.dlcard .btns { display: flex; gap: 6px; align-items: center; }

@@ -41,13 +41,29 @@ public class Dl implements Runnable {
     private final List<HttpURLConnection> conns = Collections.synchronizedList(new ArrayList<HttpURLConnection>());
 
     private volatile long total = -1;
+    /** 各分段已写入字节，用于暂停后续传 */
+    private volatile long[] seg = new long[0];
+    private final long[] segInit;
 
     public Dl(String url, File target, int threads, Cb cb) {
+        this(url, target, threads, cb, null);
+    }
+
+    public Dl(String url, File target, int threads, Cb cb, long[] segInit) {
         this.url = url;
         this.target = target;
         this.threads = Math.max(1, Math.min(16, threads));
         this.cb = cb;
+        this.segInit = segInit;
     }
+
+    /** 暂停：停掉所有连接但保留已写入的分段，供续传 */
+    public void pause() { cancel(); }
+
+    /** 各分段已写入字节快照 */
+    public long[] segSnapshot() { return seg.clone(); }
+
+    public long size() { return total; }
 
     public void cancel() {
         cancel = true;
@@ -144,15 +160,26 @@ public class Dl implements Runnable {
         raf.close();
         done.set(0);
 
+        seg = new long[n];
+        long resumed = 0;
+        if (segInit != null && segInit.length == n) {
+            for (int k = 0; k < n; k++) {
+                seg[k] = Math.max(0, Math.min(segInit[k], step + (k == n - 1 ? len % n : 0)));
+                resumed += seg[k];
+            }
+        }
+        done.set(resumed);
+
         List<Thread> ws = new ArrayList<Thread>();
         final List<String> errs = Collections.synchronizedList(new ArrayList<String>());
         for (int i = 0; i < n; i++) {
+            final int idx = i;
             final long start = i * step;
             final long end = (i == n - 1) ? len - 1 : (start + step - 1);
             Thread t = new Thread(new Runnable() {
                 public void run() {
                     try {
-                        segment(start, end);
+                        segment(idx, start, end);
                     } catch (Throwable e) {
                         if (!wholeRetry && !cancel) errs.add(msg(e));
                     }
@@ -170,8 +197,8 @@ public class Dl implements Runnable {
         }
     }
 
-    private void segment(long start, long end) throws Exception {
-        long pos = start;
+    private void segment(int idx, long start, long end) throws Exception {
+        long pos = start + (idx < seg.length ? seg[idx] : 0);
         int attempts = 0;
         RandomAccessFile f = new RandomAccessFile(target, "rw");
         try {
@@ -197,6 +224,7 @@ public class Dl implements Runnable {
                         if (cancel || wholeRetry) return;
                         f.write(buf, 0, r);
                         pos += r;
+                        if (idx < seg.length) seg[idx] += r;
                         done.addAndGet(r);
                         if (pos > end) break;
                     }

@@ -11,6 +11,8 @@ import android.content.Context;
 import android.content.BroadcastReceiver;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.ContentValues;
+import android.provider.MediaStore;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
@@ -28,6 +30,12 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,11 +50,11 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private long apkDownloadId = -1L;
     private BroadcastReceiver dlReceiver;
-    /** 应用内多线程下载任务：id -> 下载器 */
-    private final java.util.Map<String, Dl> tasks = new java.util.HashMap<String, Dl>();
-    /** 任务完成后文件的绝对路径 */
-    private final java.util.Map<String, String> taskFiles = new java.util.HashMap<String, String>();
-    private int taskSeq = 0;
+    /** 下载中心：任务状态、持久化与执行 */
+    private DlCenter dlc;
+    /** 备份文件的保存目录（导出的 JSON 都会在这里留一份） */
+    private static final String BACKUP_DIR = "backup";
+    private static final int REQ_IMPORT = 4242;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -88,6 +96,12 @@ public class MainActivity extends Activity {
         });
         web.addJavascriptInterface(new Bridge(), "GHB");
         setContentView(web);
+
+        dlc = new DlCenter(this, new DlCenter.Listener() {
+            public void onEvent(JSONObject ev) {
+                cb("window.__GH&&window.__GH.onDl(" + safe(ev.toString()) + ");");
+            }
+        });
 
         dlReceiver = new BroadcastReceiver() {
             @Override
@@ -135,6 +149,32 @@ public class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         if (web != null) web.saveState(outState);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_IMPORT) return;
+        if (res != RESULT_OK || data == null || data.getData() == null) {
+            cb("window.__GH&&window.__GH.onBackup('','已取消');");
+            return;
+        }
+        String text = null, err = "";
+        try {
+            InputStream in = getContentResolver().openInputStream(data.getData());
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            in.close();
+            text = bo.toString("UTF-8");
+        } catch (Throwable t) {
+            err = t.getMessage() == null ? "读取失败" : t.getMessage();
+        }
+        String js = "window.__GH&&window.__GH.onBackup(" +
+                JSONObject.quote(text == null ? "" : text) + "," +
+                JSONObject.quote(err) + ");";
+        cb(safe(js));
     }
 
     private void cb(final String js) {
@@ -254,99 +294,126 @@ public class MainActivity extends Activity {
             return o.toString();
         }
 
-        /**
-         * 应用内多线程下载：系统 DownloadManager 在某些镜像 / 国产 ROM 上会被拦或直接失败，
-         * 这里自己走 HttpURLConnection 分段并发拉取，进度实时推给前端。
-         */
         @JavascriptInterface
-        public String dlStart(final String url, final String fileName, final String apk, final String threadsStr) {
-            try {
-                int th = 8;
-                try { th = Integer.parseInt(threadsStr); } catch (Throwable ignore) {}
-                final String name = cleanName(fileName);
-                File dir = getExternalFilesDir("downloads");
-                if (dir == null) dir = new File(getFilesDir(), "downloads");
-                if (!dir.exists()) dir.mkdirs();
-                File out = new File(dir, name);
-                if (out.exists() && !out.delete()) {
-                    // 文件被占用，换个名字
-                    String alt = name + "." + System.currentTimeMillis() % 10000;
-                    out = new File(dir, alt);
+        public String dlStart(final String url, final String fileName, final String apk, final String threadsStr, final String src, final String line) {
+            int th = 8;
+            try { th = Integer.parseInt(threadsStr); } catch (Throwable ignore) {}
+            String id = dlc.start(url, src, line, fileName, "1".equals(apk), th);
+            startDlService();
+            return id;
+        }
+
+        /** 下载中心列表快照 */
+        /** 拉起前台服务保活（Android 8+ 必须用 startForegroundService） */
+        private void startDlService() {
+            ui.post(new Runnable() {
+                public void run() {
+                    try {
+                        Intent it = new Intent(MainActivity.this, DlService.class);
+                        if (Build.VERSION.SDK_INT >= 26) startForegroundService(it);
+                        else startService(it);
+                    } catch (Throwable ignore) {}
                 }
-                final String id = "t" + (++taskSeq);
-                final boolean isApk = "1".equals(apk);
-                final String safeName = name;
-                Dl.Cb c = new Dl.Cb() {
-                    public void progress(long done, long total, long bps, int ths) {
-                        JSONObject o = new JSONObject();
-                        try {
-                            o.put("id", id);
-                            o.put("st", "run");
-                            o.put("d", done);
-                            o.put("t", total);
-                            o.put("bps", bps);
-                            o.put("th", ths);
-                            o.put("n", safeName);
-                            o.put("apk", isApk ? 1 : 0);
-                        } catch (Throwable ignore) {}
-                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
-                    }
-
-                    public void state(String msg) {
-                        JSONObject o = new JSONObject();
-                        try {
-                            o.put("id", id);
-                            o.put("st", "run");
-                            o.put("msg", msg == null ? "" : msg);
-                            o.put("n", safeName);
-                        } catch (Throwable ignore) {}
-                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
-                    }
-
-                    public void done(String path, long size) {
-                        taskFiles.put(id, path);
-                        JSONObject o = new JSONObject();
-                        try {
-                            o.put("id", id);
-                            o.put("st", "done");
-                            o.put("d", size);
-                            o.put("t", size);
-                            o.put("path", path);
-                            o.put("n", safeName);
-                            o.put("apk", isApk ? 1 : 0);
-                        } catch (Throwable ignore) {}
-                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
-                        tasks.remove(id);
-                    }
-
-                    public void error(String msg) {
-                        JSONObject o = new JSONObject();
-                        try {
-                            o.put("id", id);
-                            o.put("st", "err");
-                            o.put("msg", msg == null ? "" : msg);
-                            o.put("n", safeName);
-                            o.put("apk", isApk ? 1 : 0);
-                        } catch (Throwable ignore) {}
-                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
-                        tasks.remove(id);
-                    }
-                };
-                Dl dl = new Dl(url, out, th, c);
-                tasks.put(id, dl);
-                pool.execute(dl);
-                return id;
-            } catch (Throwable e) {
-                return "0";
-            }
+            });
         }
 
         @JavascriptInterface
-        public void dlCancel(final String id) {
+        public void dlKeepAlive() {
+            startDlService();
+        }
+
+        /** 从暂停态继续全部 */
+        @JavascriptInterface
+        public void dlResumeAll() {
+            String snap = dlc.snapshot();
             try {
-                Dl d = tasks.get(id);
-                if (d != null) d.cancel();
+                JSONArray a = new JSONArray(snap);
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject o = a.getJSONObject(i);
+                    if ("pause".equals(o.optString("state")) || "queue".equals(o.optString("state"))) {
+                        dlc.resume(o.optString("id"));
+                    }
+                }
             } catch (Throwable ignore) {}
+            startDlService();
+        }
+
+        @JavascriptInterface
+        public void dlSetMax(final int n) {
+            dlc.setMaxConcurrent(n);
+        }
+
+        /** 当前网络类型：wifi / mobile / other */
+        @JavascriptInterface
+        public String netType() {
+            try {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+                if (ni == null || !ni.isConnected()) return "none";
+                int t = ni.getType();
+                if (t == android.net.ConnectivityManager.TYPE_WIFI) return "wifi";
+                if (t == android.net.ConnectivityManager.TYPE_MOBILE) return "mobile";
+                return "other";
+            } catch (Throwable e) {
+                return "unknown";
+            }
+        }
+
+        /** 跳到系统的电池优化白名单设置，减少被后台清理 */
+        @JavascriptInterface
+        public void batteryGuide() {
+            ui.post(new Runnable() {
+                public void run() {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                            i.setData(Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                            return;
+                        }
+                    } catch (Throwable ignore) {}
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS));
+                    } catch (Throwable ignore) {}
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String dlTasks() {
+            return dlc.snapshot();
+        }
+
+        @JavascriptInterface
+        public void dlPause(final String id) {
+            dlc.pause(id);
+        }
+
+        @JavascriptInterface
+        public void dlResume(final String id) {
+            dlc.resume(id);
+        }
+
+        /** 兼容旧调用：取消即暂停并保留断点 */
+        @JavascriptInterface
+        public void dlCancel(final String id) {
+            dlc.pause(id);
+        }
+
+        @JavascriptInterface
+        public void dlRemove(final String id) {
+            dlc.remove(id);
+        }
+
+        @JavascriptInterface
+        public void dlClearDone() {
+            dlc.removeAllDone();
+        }
+
+        /** 换线路：用新地址从 0 重下 */
+        @JavascriptInterface
+        public void dlRestart(final String id, final String url, final String line) {
+            dlc.restart(id, url, line);
         }
 
         /** 打开已下载的文件：APK 直接调安装器，其他类型交给系统选择器 */
@@ -355,10 +422,8 @@ public class MainActivity extends Activity {
             ui.post(new Runnable() {
                 public void run() {
                     try {
-                        String p = taskFiles.get(id);
-                        if (p == null) { toast("文件还没下载完成"); return; }
-                        File f = new File(p);
-                        if (!f.exists()) { toast("文件已被删除"); return; }
+                        File f = dlc.fileOf(id);
+                        if (f == null) { toast("文件还没下载完成"); return; }
                         Uri u = ApkProvider.uriFor(f);
                         boolean apk = f.getName().toLowerCase().endsWith(".apk");
                         Intent i = new Intent(Intent.ACTION_VIEW);
@@ -373,12 +438,9 @@ public class MainActivity extends Activity {
             });
         }
 
-        /** 下载目录路径，方便前端提示用户 */
         @JavascriptInterface
         public String dlDir() {
-            File d = getExternalFilesDir("downloads");
-            if (d == null) d = new File(getFilesDir(), "downloads");
-            return d.getAbsolutePath();
+            return dlc.dir().getAbsolutePath();
         }
 
         @JavascriptInterface
@@ -474,6 +536,82 @@ public class MainActivity extends Activity {
                     try {
                         android.widget.Toast.makeText(MainActivity.this, msg, android.widget.Toast.LENGTH_SHORT).show();
                     } catch (Throwable ignore) {}
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String backupExport(final String json) {
+            final String body = json == null ? "{}" : json;
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date());
+            final String fileName = "gh-radar-backup-" + stamp + ".json";
+            String where = "";
+            // 1) 应用专属目录留底
+            try {
+                File dir = new File(getExternalFilesDir(null), BACKUP_DIR);
+                if (!dir.exists()) dir.mkdirs();
+                FileOutputStream fo = new FileOutputStream(new File(dir, fileName));
+                fo.write(body.getBytes("UTF-8"));
+                fo.flush();
+                fo.close();
+                where = new File(dir, fileName).getAbsolutePath();
+            } catch (Throwable ignore) {}
+            // 2) 公共下载目录，方便用户自己拷走
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    cv.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/仓库雷达");
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        java.io.OutputStream os = getContentResolver().openOutputStream(uri);
+                        if (os != null) {
+                            os.write(body.getBytes("UTF-8"));
+                            os.flush();
+                            os.close();
+                            where = where + "\nDownload/仓库雷达/" + fileName;
+                        }
+                    }
+                } else {
+                    File pub = new File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DOWNLOADS), fileName);
+                    FileOutputStream fo = new FileOutputStream(pub);
+                    fo.write(body.getBytes("UTF-8"));
+                    fo.flush();
+                    fo.close();
+                    where = where + "\n" + pub.getAbsolutePath();
+                }
+            } catch (Throwable ignore) {}
+            return where;
+        }
+
+        @JavascriptInterface
+        public void shareText(final String text) {
+            ui.post(new Runnable() {
+                public void run() {
+                    try {
+                        Intent it = new Intent(Intent.ACTION_SEND);
+                        it.setType("text/plain");
+                        it.putExtra(Intent.EXTRA_TEXT, text == null ? "" : text);
+                        startActivity(Intent.createChooser(it, "分享备份"));
+                    } catch (Throwable ignore) {}
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void backupImport() {
+            ui.post(new Runnable() {
+                public void run() {
+                    try {
+                        Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        it.addCategory(Intent.CATEGORY_OPENABLE);
+                        it.setType("*/*");
+                        startActivityForResult(it, REQ_IMPORT);
+                    } catch (Throwable t) {
+                        cb("window.__GH&&window.__GH.onBackup('','" + (t.getMessage() == null ? "打不开文件选择器" : safe(t.getMessage().replace("'", " "))) + "');");
+                    }
                 }
             });
         }
