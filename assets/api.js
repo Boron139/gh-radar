@@ -13,6 +13,9 @@
       delete pending[res.id];
       if (!res.code) { p.reject(new Error(res.err || '网络不可达')); return; }
       p.resolve(res);
+    },
+    onDl: function (ev) {
+      try { if (global.__onDlEvent) global.__onDlEvent(ev); } catch (e) {}
     }
   };
 
@@ -173,6 +176,8 @@
     interval: 6,
     notify: true,
     officialOnly: true,
+    dlMode: 'builtin',     // builtin=应用内多线程下载（默认）；system=系统 DownloadManager
+    threads: 8,            // 内置下载的并发线程数
     dlPick: '',            // 手动指定的下载线路，空=自动选最快
     api: [
       { url: 'https://api.github.com', on: true, ms: 0 },
@@ -196,6 +201,8 @@
     if (!cfg.dl || !cfg.dl.length) cfg.dl = JSON.parse(JSON.stringify(DEFAULT_CFG.dl));
     if (typeof cfg.interval !== 'number') cfg.interval = 6;
     if (typeof cfg.dlPick !== 'string') cfg.dlPick = '';
+    if (cfg.dlMode !== 'system') cfg.dlMode = 'builtin';
+    if (typeof cfg.threads !== 'number' || cfg.threads < 1) cfg.threads = 8;
     return cfg;
   }
 

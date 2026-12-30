@@ -27,6 +27,7 @@ import android.webkit.WebViewClient;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,6 +42,11 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private long apkDownloadId = -1L;
     private BroadcastReceiver dlReceiver;
+    /** 应用内多线程下载任务：id -> 下载器 */
+    private final java.util.Map<String, Dl> tasks = new java.util.HashMap<String, Dl>();
+    /** 任务完成后文件的绝对路径 */
+    private final java.util.Map<String, String> taskFiles = new java.util.HashMap<String, String>();
+    private int taskSeq = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -146,6 +152,19 @@ public class MainActivity extends Activity {
         return s.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
     }
 
+    /** 把 Release 资产名里的非法字符洗掉，过长时保留扩展名截断 */
+    static String cleanName(String fileName) {
+        String name = fileName == null ? "download.bin" : fileName;
+        name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+        if (name.length() > 90) {
+            String ext = "";
+            int dot = name.lastIndexOf('.');
+            if (dot > 0) ext = name.substring(dot);
+            name = name.substring(0, Math.min(60, name.length())) + ext;
+        }
+        return name;
+    }
+
     private void postJson(String fn, String rid, Net.Resp r, boolean ping) {
         try {
             JSONObject o = new JSONObject();
@@ -196,17 +215,10 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String download(final String url, final String fileName, final String mime, final String apk) {
             try {
-                String name = fileName == null ? "download.bin" : fileName;
-                name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
-                if (name.length() > 90) {
-                    String ext = "";
-                    int dot = name.lastIndexOf('.');
-                    if (dot > 0) ext = name.substring(dot);
-                    name = name.substring(0, Math.min(60, name.length())) + ext;
-                }
+                String name = cleanName(fileName);
                 DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
                 DownloadManager.Request rq = new DownloadManager.Request(Uri.parse(url));
-                rq.setTitle("GitHub雷达 下载");
+                rq.setTitle("仓库雷达 下载");
                 rq.setDescription(name);
                 rq.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                 rq.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
@@ -240,6 +252,133 @@ public class MainActivity extends Activity {
                 if (c != null) try { c.close(); } catch (Throwable ignore) {}
             }
             return o.toString();
+        }
+
+        /**
+         * 应用内多线程下载：系统 DownloadManager 在某些镜像 / 国产 ROM 上会被拦或直接失败，
+         * 这里自己走 HttpURLConnection 分段并发拉取，进度实时推给前端。
+         */
+        @JavascriptInterface
+        public String dlStart(final String url, final String fileName, final String apk, final String threadsStr) {
+            try {
+                int th = 8;
+                try { th = Integer.parseInt(threadsStr); } catch (Throwable ignore) {}
+                final String name = cleanName(fileName);
+                File dir = getExternalFilesDir("downloads");
+                if (dir == null) dir = new File(getFilesDir(), "downloads");
+                if (!dir.exists()) dir.mkdirs();
+                File out = new File(dir, name);
+                if (out.exists() && !out.delete()) {
+                    // 文件被占用，换个名字
+                    String alt = name + "." + System.currentTimeMillis() % 10000;
+                    out = new File(dir, alt);
+                }
+                final String id = "t" + (++taskSeq);
+                final boolean isApk = "1".equals(apk);
+                final String safeName = name;
+                Dl.Cb c = new Dl.Cb() {
+                    public void progress(long done, long total, long bps, int ths) {
+                        JSONObject o = new JSONObject();
+                        try {
+                            o.put("id", id);
+                            o.put("st", "run");
+                            o.put("d", done);
+                            o.put("t", total);
+                            o.put("bps", bps);
+                            o.put("th", ths);
+                            o.put("n", safeName);
+                            o.put("apk", isApk ? 1 : 0);
+                        } catch (Throwable ignore) {}
+                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
+                    }
+
+                    public void state(String msg) {
+                        JSONObject o = new JSONObject();
+                        try {
+                            o.put("id", id);
+                            o.put("st", "run");
+                            o.put("msg", msg == null ? "" : msg);
+                            o.put("n", safeName);
+                        } catch (Throwable ignore) {}
+                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
+                    }
+
+                    public void done(String path, long size) {
+                        taskFiles.put(id, path);
+                        JSONObject o = new JSONObject();
+                        try {
+                            o.put("id", id);
+                            o.put("st", "done");
+                            o.put("d", size);
+                            o.put("t", size);
+                            o.put("path", path);
+                            o.put("n", safeName);
+                            o.put("apk", isApk ? 1 : 0);
+                        } catch (Throwable ignore) {}
+                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
+                        tasks.remove(id);
+                    }
+
+                    public void error(String msg) {
+                        JSONObject o = new JSONObject();
+                        try {
+                            o.put("id", id);
+                            o.put("st", "err");
+                            o.put("msg", msg == null ? "" : msg);
+                            o.put("n", safeName);
+                            o.put("apk", isApk ? 1 : 0);
+                        } catch (Throwable ignore) {}
+                        cb("window.__GH&&window.__GH.onDl(" + safe(o.toString()) + ");");
+                        tasks.remove(id);
+                    }
+                };
+                Dl dl = new Dl(url, out, th, c);
+                tasks.put(id, dl);
+                pool.execute(dl);
+                return id;
+            } catch (Throwable e) {
+                return "0";
+            }
+        }
+
+        @JavascriptInterface
+        public void dlCancel(final String id) {
+            try {
+                Dl d = tasks.get(id);
+                if (d != null) d.cancel();
+            } catch (Throwable ignore) {}
+        }
+
+        /** 打开已下载的文件：APK 直接调安装器，其他类型交给系统选择器 */
+        @JavascriptInterface
+        public void dlOpen(final String id, final String mime) {
+            ui.post(new Runnable() {
+                public void run() {
+                    try {
+                        String p = taskFiles.get(id);
+                        if (p == null) { toast("文件还没下载完成"); return; }
+                        File f = new File(p);
+                        if (!f.exists()) { toast("文件已被删除"); return; }
+                        Uri u = ApkProvider.uriFor(f);
+                        boolean apk = f.getName().toLowerCase().endsWith(".apk");
+                        Intent i = new Intent(Intent.ACTION_VIEW);
+                        i.setDataAndType(u, apk ? "application/vnd.android.package-archive"
+                                : (mime == null || mime.length() == 0 ? "application/octet-stream" : mime));
+                        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    } catch (Throwable e) {
+                        toast("无法打开文件：" + e.getMessage());
+                    }
+                }
+            });
+        }
+
+        /** 下载目录路径，方便前端提示用户 */
+        @JavascriptInterface
+        public String dlDir() {
+            File d = getExternalFilesDir("downloads");
+            if (d == null) d = new File(getFilesDir(), "downloads");
+            return d.getAbsolutePath();
         }
 
         @JavascriptInterface

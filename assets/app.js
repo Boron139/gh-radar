@@ -1,4 +1,4 @@
-/* GitHub雷达 — 界面与业务逻辑（ES5，兼容旧 WebView） */
+/* 仓库雷达（GH Radar）— 界面与业务逻辑（ES5，兼容旧 WebView） */
 (function () {
   'use strict';
 
@@ -344,6 +344,27 @@
       '<div class="addrow"><input id="addApi" placeholder="自定义 API 镜像，如 https://api.xxx.com"><button class="btn sm" data-act="add-mirror" data-k="api">添加</button></div>' +
       '</div>';
 
+    html += '<div class="section-title">下载</div>';
+    html += '<div class="card">' +
+      '<div class="set-item"><div class="lab"><b>下载方式</b><span>内置多线程更稳，系统下载偶尔会被拦</span></div>' +
+      '<div style="display:flex;gap:4px">' +
+      [['builtin', '内置'], ['system', '系统']].map(function (o) {
+        var on = cfg.dlMode === o[0];
+        return '<button class="mini ' + (on ? 'on' : '') + '" data-act="dl-mode" data-v="' + o[0] + '" style="' +
+          (on ? 'background:#14361f;border-color:#2b6b3a;color:#56d364' : '') + '">' + o[1] + '</button>';
+      }).join('') +
+      '</div></div>' +
+      '<div class="set-item"><div class="lab"><b>并发线程</b><span>镜像限速时调到 4，一般 8 够用</span></div>' +
+      '<div style="display:flex;gap:4px">' +
+      [4, 8, 16].map(function (v) {
+        var on = (cfg.threads || 8) === v;
+        return '<button class="mini ' + (on ? 'on' : '') + '" data-act="dl-threads" data-v="' + v + '" style="' +
+          (on ? 'background:#14361f;border-color:#2b6b3a;color:#56d364' : '') + '">' + v + '</button>';
+      }).join('') +
+      '</div></div>' +
+      '<div class="hint" style="margin-top:6px">内置下载会分段并发拉取，支持断线重试；下载的文件存在应用专属目录，安装包可直接调起安装器。</div>' +
+      '</div>';
+
     html += '<div class="section-title">下载加速器<span class="act" data-act="mirror-test">测速</span></div>';
     html += '<div class="card">' + mirrorRows('dl') +
       '<div class="addrow"><input id="addDl" placeholder="反代前缀，如 https://ghproxy.xxx/"><button class="btn sm" data-act="add-mirror" data-k="dl">添加</button></div>' +
@@ -358,7 +379,7 @@
       '<button class="btn sm danger" data-act="clear-watch">清空</button></div>' +
       '</div>';
 
-    html += '<div class="foot">GitHub雷达 1.1<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
+    html += '<div class="foot">仓库雷达 1.2<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
     return html;
   }
 
@@ -788,21 +809,106 @@
     return String(u || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
   }
 
-  function downloadAsset(url, name, isApk) {
-    var finalUrl = A.dlUrl(cfg, url);
-    if (!Native || !Native.download) {
-      window.open(finalUrl);
-      return;
-    }
-    var m = A.pickDl(cfg);
-    var id = Native.download(finalUrl, name, isApk ? 'application/vnd.android.package-archive' : '', isApk ? '1' : '0');
-    if (!id || id === '0') { toast('下载任务创建失败'); return; }
-    toast('线路：' + (m && m.url ? hostOf(m.url) : '直连 GitHub'));
-    trackDownload(id, name, isApk);
+  /* 当前进行的下载任务 */
+  var DL = { id: '', name: '', apk: false, kind: 'builtin' };
+
+  function dlBarShow(name) {
+    var bar = $('dlbar');
+    if (!bar) return;
+    bar.className = 'dlbar show';
+    bar.innerHTML =
+      '<div class="dlmain">' +
+        '<div class="dlname">' + h(name) + '</div>' +
+        '<div class="bar"><i></i></div>' +
+        '<div class="dlstat" id="dlStat">正在连接…</div>' +
+      '</div>' +
+      '<button class="mini" data-act="dl-cancel">取消</button>';
   }
 
+  function dlPaint(o) {
+    var bar = $('dlbar');
+    if (!bar) return;
+    var d = Number(o.d) || 0, t = Number(o.t) || 0;
+    var pct = t > 0 ? Math.min(100, Math.round(d / t * 100)) : 0;
+    var i = bar.getElementsByTagName('i')[0];
+    if (i) i.style.width = pct + '%';
+    var st = $('dlStat');
+    if (!st) return;
+    if (o.st === 'done') {
+      st.textContent = '已完成 · ' + A.fmtSize(o.d || t);
+      return;
+    }
+    if (o.st === 'err') {
+      st.textContent = '失败：' + (o.msg || '未知错误');
+      return;
+    }
+    var txt = (t > 0 ? A.fmtSize(d) + ' / ' + A.fmtSize(t) : A.fmtSize(d)) + ' · ' + pct + '%';
+    if (o.bps > 0) txt += ' · ' + A.fmtSize(o.bps) + '/s';
+    if (o.th > 1) txt += ' · ' + o.th + ' 线程';
+    if (o.msg) txt += ' · ' + o.msg;
+    st.textContent = txt;
+  }
+
+  function dlHide(delay) {
+    setTimeout(function () {
+      var bar = $('dlbar');
+      if (bar) bar.className = 'dlbar';
+    }, delay || 1500);
+  }
+
+  /* 原生下载器的事件回调（api.js 的 __GH.onDl 转发过来） */
+  window.__onDlEvent = function (ev) {
+    if (!ev || (DL.id && ev.id !== DL.id)) return;
+    dlPaint(ev);
+    if (ev.st === 'done') {
+      DL.id = '';
+      if (ev.apk) {
+        toast('下载完成，正在调起安装…');
+        dlHide(1200);
+        try { Native.dlOpen(ev.id, 'application/vnd.android.package-archive'); } catch (e) {}
+      } else {
+        toast('下载完成：' + (ev.path || ev.n || ''));
+        dlHide(2000);
+      }
+    } else if (ev.st === 'err') {
+      DL.id = '';
+      toast('下载失败：' + (ev.msg || '') + '，可在设置里换条线路再试');
+      dlHide(2600);
+    }
+  };
+
+  function downloadAsset(url, name, isApk) {
+    var finalUrl = A.dlUrl(cfg, url);
+    var m = A.pickDl(cfg);
+    var line = (m && m.url) ? hostOf(m.url) : '直连 GitHub';
+    if (!Native) { window.open(finalUrl); return; }
+
+    if (cfg.dlMode === 'system' && Native.download) {
+      var sid = Native.download(finalUrl, name, isApk ? 'application/vnd.android.package-archive' : '', isApk ? '1' : '0');
+      if (!sid || sid === '0') { toast('下载任务创建失败'); return; }
+      toast('线路：' + line + ' · 系统下载');
+      trackDownload(sid, name, isApk);
+      return;
+    }
+
+    if (!Native.dlStart) { window.open(finalUrl); return; }
+    var th = cfg.threads || 8;
+    DL = { id: '', name: name, apk: !!isApk, kind: 'builtin' };
+    dlBarShow(name);
+    toast('线路：' + line + ' · ' + th + ' 线程');
+    var id = Native.dlStart(finalUrl, name, isApk ? '1' : '0', String(th));
+    if (!id || id === '0') {
+      $('dlbar').className = 'dlbar';
+      toast('下载任务创建失败');
+      return;
+    }
+    DL.id = id;
+  }
+
+  /* 兼容旧的系统下载轮询 */
   function trackDownload(id, name, isApk) {
     var bar = $('dlbar');
+    if (!bar) return;
     bar.className = 'dlbar show';
     bar.innerHTML = '<div class="txt">' + h(name) + '</div><div class="bar"><i></i></div><div class="txt" style="max-width:52px" id="dlPct">0%</div>';
     var timer = setInterval(function () {
@@ -816,7 +922,7 @@
       if (st.s === 8) {
         clearInterval(timer);
         bar.className = 'dlbar';
-        toast(isApk ? '下载完成，正在调起安装…' : '下载完成，可在“下载”目录查看');
+        toast(isApk ? '下载完成，正在调起安装…' : '下载完成');
       } else if (st.s === 16) {
         clearInterval(timer);
         bar.className = 'dlbar';
@@ -1043,6 +1149,26 @@
     }
     if (act === 'dl') {
       downloadAsset(el.getAttribute('data-u'), el.getAttribute('data-n'), el.getAttribute('data-apk') === '1');
+      return;
+    }
+    if (act === 'dl-cancel') {
+      if (DL.id && Native && Native.dlCancel) { try { Native.dlCancel(DL.id); } catch (e) {} }
+      DL.id = '';
+      var bar = $('dlbar');
+      if (bar) bar.className = 'dlbar';
+      toast('已取消下载');
+      return;
+    }
+    if (act === 'dl-mode') {
+      cfg.dlMode = v === 'system' ? 'system' : 'builtin';
+      A.cfg.save(cfg);
+      render();
+      return;
+    }
+    if (act === 'dl-threads') {
+      cfg.threads = parseInt(v, 10) || 8;
+      A.cfg.save(cfg);
+      render();
       return;
     }
     if (act === 'rel-toggle') { S.releasesAll = !S.releasesAll; renderSheet(); return; }

@@ -14,7 +14,7 @@ JAVAC="${JAVAC:-${JAVA_HOME:+$JAVA_HOME/bin/}javac}"
 KS="${KEYSTORE:-$HOME/.android/debug.keystore}"
 KS_PASS="${KS_PASS:-android}"
 KS_ALIAS="${KS_ALIAS:-androiddebugkey}"
-OUT="${OUT:-GitHubRadar.apk}"
+OUT="${OUT:-gh-radar.apk}"
 
 for f in "$BT/aapt2" "$BT/d8" "$BT/zipalign" "$BT/apksigner" "$AJ"; do
   [ -e "$f" ] || { echo "缺少文件: $f"; echo "请设置 ANDROID_HOME 指向 Android SDK 根目录"; exit 1; }
@@ -42,8 +42,12 @@ echo "== aapt2 link =="
 
 echo "== javac =="
 find src build/gen -name "*.java" > build/sources.txt
-"$JAVAC" -source 11 -target 11 -encoding UTF-8 -classpath "$AJ" \
-  -d build/classes @build/sources.txt 2>&1 | grep -v "bootstrap class path" || true
+if ! "$JAVAC" -source 11 -target 11 -encoding UTF-8 -classpath "$AJ" \
+  -d build/classes @build/sources.txt > build/javac.log 2>&1; then
+  grep -v "bootstrap class path" build/javac.log
+  echo "!! javac 失败"
+  exit 1
+fi
 
 echo "== d8 =="
 find build/classes -name "*.class" > build/classes.txt

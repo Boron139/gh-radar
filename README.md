@@ -1,4 +1,6 @@
-# gh-radar · GitHub 项目监控与镜像加速下载
+# gh-radar · 仓库雷达（GH Radar）
+
+> 应用的显示名已改为「仓库雷达」，仓库名 `gh-radar` 同样不含 GitHub 商标 —— 只是按 GitHub 品牌规范，产品名里不出现 GitHub 字样；正文里提到 GitHub 均属客观描述。
 
 一个不含 Google 服务的轻量 Android 客户端：输入软件名或 GitHub 项目地址，就能盯住该项目的 **Release 新版本**，并借国内镜像站自动加速下载 APK。
 
@@ -10,7 +12,8 @@
 - **Release 查新**：自动取最新正式版，`v13.6.0 > v13.5.4`、`2.0.0-beta < 2.0.0` 这类版本号比较与预发布识别都已处理。
 - **APK 资产智能挑选**：从 Release 附件里按文件名与本机 CPU 架构（arm64-v8a / armeabi-v7a / x86_64 / universal / debug）选最合适的包，避免下错架构。
 - **内置镜像加速器**：API 镜像与下载镜像各一组，启动时自动测速择优，也可手动指定或自定义前缀。
-- **断点式下载体验**：系统 DownloadManager 下载，进度条实时刷新，下载完成后直接拉起安装器。
+- **应用内多线程下载**：不走系统 DownloadManager，自己用 `HttpURLConnection` 分段并发拉取（默认 8 线程，可调 4/8/16），带重试、进度与速率显示、随时取消；服务器不支持 Range 时自动退化为单流。下载完成直接调起安装器。
+- **下载方式可选**：默认内置多线程，个别场景可在设置里切回系统下载。
 - **自动巡检**：后台定时任务（AlarmManager，开机自恢复）检查已监控项目是否发新版本，命中就发系统通知。
 - **本机版本核对**：绑定手机上已安装的同名应用后，直接读包名与版本号，显示「本机 vX → 最新 vY」。
 - **GitHub 登录**：两种方式任选 —— 粘贴 Personal Access Token（可把 60 次/小时的额度提到 5000）；或 OAuth 设备码登录（自建 OAuth App，勾选 Enable Device Flow）。
@@ -18,7 +21,7 @@
 
 ## 安装
 
-从 [Releases](../../releases) 下载最新的 `GitHubRadar-*.apk` 安装即可，minSdk 21（Android 5.0）以上，targetSdk 34。
+从 [Releases](../../releases) 下载最新的 `gh-radar-v*.apk` 安装即可，minSdk 21（Android 5.0）以上，targetSdk 34。
 
 首次使用建议：
 
@@ -48,6 +51,8 @@ AndroidManifest.xml          清单：权限、WebView 主 Activity、后台巡�
 build.sh                     一键打包脚本
 src/com/jy/ghwatch/
   MainActivity.java          WebView 壳 + 注入给前端的 JS 桥（HTTP、下载、安装、包信息、通知、配置持久化）
+  Dl.java                    应用内多线程分段下载器（纯 Java，可脱离 Android 单独回归测试）
+  ApkProvider.java           极简 ContentProvider，把私有下载目录里的文件以 content:// 交给安装器
   Net.java                   GET / POST 网络层
   CheckReceiver.java         后台巡检 + 系统通知
 assets/                      前端（全部离线内置，不走远程页面）
@@ -87,6 +92,7 @@ token 只保存在本机 SharedPreferences，仅用于调 `api.github.com`，不
 ## 隐私
 
 - 没有账号体系、没有服务端、没有埋点。
+- 下载的文件放在应用专属目录（`Android/data/com.jy.ghwatch/files/downloads`），卸载 App 会一起清掉。
 - 需要 `QUERY_ALL_PACKAGES` 是为了「绑定本机应用、读版本号」这一功能；不需要可以在清单里删掉，删除后该功能失效。
 - 监控列表、历史、配置全部存本地。
 
