@@ -11,6 +11,12 @@ import android.content.Context;
 import android.content.BroadcastReceiver;
 import android.content.Intent;
 import android.content.IntentFilter;
+import java.util.Locale;
+import java.util.Date;
+import java.text.SimpleDateFormat;
+import java.io.FileOutputStream;
+import android.provider.MediaStore;
+import android.content.ContentValues;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
@@ -473,6 +479,66 @@ public class MainActivity extends Activity {
                 public void run() {
                     try {
                         android.widget.Toast.makeText(MainActivity.this, msg, android.widget.Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignore) {}
+                }
+            });
+        }
+
+        /** 导出备份：写公共下载目录（API 29+ 走 MediaStore），应用私有目录留底 */
+        @JavascriptInterface
+        public String backupExport(final String json) {
+            final String body = json == null ? "{}" : json;
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date());
+            final String fileName = "gh-radar-backup-" + stamp + ".json";
+            String where = "";
+            try {
+                java.io.File dir = new java.io.File(getExternalFilesDir(null), "backup");
+                if (!dir.exists()) dir.mkdirs();
+                java.io.File f = new java.io.File(dir, fileName);
+                FileOutputStream fo = new FileOutputStream(f);
+                fo.write(body.getBytes("UTF-8"));
+                fo.flush();
+                fo.close();
+                where = f.getAbsolutePath();
+            } catch (Throwable ignore) {}
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues cv = new ContentValues();
+                    cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    cv.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/仓库雷达");
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (uri != null) {
+                        java.io.OutputStream os = getContentResolver().openOutputStream(uri);
+                        if (os != null) {
+                            os.write(body.getBytes("UTF-8"));
+                            os.flush();
+                            os.close();
+                            where = where + "\nDownload/仓库雷达/" + fileName;
+                        }
+                    }
+                } else {
+                    java.io.File pub = new java.io.File(Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DOWNLOADS), fileName);
+                    FileOutputStream fo = new FileOutputStream(pub);
+                    fo.write(body.getBytes("UTF-8"));
+                    fo.flush();
+                    fo.close();
+                    where = where + "\n" + pub.getAbsolutePath();
+                }
+            } catch (Throwable ignore) {}
+            return where;
+        }
+
+        @JavascriptInterface
+        public void shareText(final String text) {
+            ui.post(new Runnable() {
+                public void run() {
+                    try {
+                        Intent it = new Intent(Intent.ACTION_SEND);
+                        it.setType("text/plain");
+                        it.putExtra(Intent.EXTRA_TEXT, text == null ? "" : text);
+                        startActivity(Intent.createChooser(it, "分享备份"));
                     } catch (Throwable ignore) {}
                 }
             });

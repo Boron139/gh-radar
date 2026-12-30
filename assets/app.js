@@ -10,6 +10,7 @@
   var hist = A.readJSON('gh_hist', []);
 
   var S = {
+    bakPath: '',
     tab: 'discover',
     disc: 'trend',
     discData: {},
@@ -431,6 +432,11 @@
 
     html += '<div class="section-title">数据</div>';
     html += '<div class="card">' +
+      '<div class="set-item"><div class="lab"><b>导出备份</b><span>设置、登录 Token、监控列表打包成 JSON</span></div>' +
+      '<button class="btn sm primary" data-act="backup-export">导出</button></div>' +
+      '<div class="set-item"><div class="lab"><b>分享备份</b><span>发到微信 / 文件传输助手带走</span></div>' +
+      '<button class="btn sm ghost" data-act="backup-share">分享</button></div>' +
+      (S.bakPath ? '<div class="hint" style="margin-top:6px">最近导出：' + h(S.bakPath).split('\n').join('<br>') + '</div>' : '') +
       '<div class="set-item"><div class="lab"><b>清空接口缓存</b><span>接口异常时试一下</span></div>' +
       '<button class="btn sm" data-act="clear-cache">清理</button></div>' +
       '<div class="set-item"><div class="lab"><b>监控项</b><span>共 ' + watch.length + ' 个</span></div>' +
@@ -439,6 +445,36 @@
 
     html += '<div class="foot">仓库雷达 1.3<br>内置多镜像自动测速 · Release 更新提醒 · APK 直装<br>数据仅保存在本机</div>';
     return html;
+  }
+
+  /* ---------------- 备份导出（给旧版本迁数据用） ---------------- */
+  function backupJson() {
+    return JSON.stringify({
+      app: 'gh-radar', type: 'backup', ver: '1.3.1', at: Date.now(),
+      cfg: cfg, watch: watch
+    }, null, 2);
+  }
+
+  function doBackupExport() {
+    var body = backupJson();
+    if (Native && Native.backupExport) {
+      var where = '';
+      try { where = Native.backupExport(body) || ''; } catch (e) { where = ''; }
+      if (where) {
+        S.bakPath = where;
+        toast('已导出：' + where.split('\n')[0]);
+        render();
+        return;
+      }
+      toast('导出失败，试试「分享备份」');
+      return;
+    }
+    toast('导出需要在 App 内操作');
+  }
+
+  function doBackupShare() {
+    if (Native && Native.shareText) { Native.shareText(backupJson()); return; }
+    toast('分享需要在 App 内操作');
   }
 
   /* ---------------- 主渲染 ---------------- */
@@ -1416,6 +1452,8 @@
     }
     if (act === 'logout') { logout(); return; }
     if (act === 'rate-refresh') { toast('正在查询额度…'); refreshRate(); return; }
+    if (act === 'backup-export') { doBackupExport(); return; }
+    if (act === 'backup-share') { doBackupShare(); return; }
     if (act === 'clear-cache') { A.clearCache(); toast('接口缓存已清空'); return; }
     if (act === 'clear-watch') {
       if (!watch.length) { toast('本来就是空的'); return; }
